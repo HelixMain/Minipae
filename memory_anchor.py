@@ -37,6 +37,26 @@ a fresh ScopedClient.list(), …) or raw relay events: the events path runs
 minipae's own read path (select_heads signature check → decode_body),
 refuses heads signed by anyone other than the anchored agent, and feeds
 the decoded live entries into the same recovery check.
+
+External-root mode (option A, routed via Bino): SID computes a
+``namespace_root`` — a Merkle root over sha256(d_tag:content_hash) of its
+sealed blobs — and exports ``{namespace_root: 64-hex, entries:
+[{slug, d_tag, content_hash}]}``. That root and the internal plaintext
+root above differ BY CONSTRUCTION and must never be compared byte-equal.
+In external mode the anchor instead signs SID's supplied root digest +
+index manifest (slug -> {d_tag, content_hash}); verification checks the
+signature binds exactly those inputs (minipae does not recompute SID's
+Merkle fold), and recovery checks a recovered index against the signed
+manifest. On the events path an index entry is derived as
+d_tag = minipae d_tag(slug, kc), content_hash = sha256(event content
+utf-8) — a minipae-side definition pending SID confirmation via Bino;
+any mismatch there is flagged to Bino, not guessed further.
+
+HARD RULE: a minipae calendar proof must never be copied into a SID
+certificate ``time.ots_proof`` / ``anchored=true`` claim. Real
+OpenTimestamps wire anchoring is a Phase 6 anchor-tool decision and is
+out of scope here; the calendar proof only ever attests minipae's own
+anchor digest, in minipae's own format.
 """
 from __future__ import annotations
 
@@ -48,6 +68,8 @@ from typing import Any, Optional
 import minipae as m
 
 ANCHOR_SCHEMA = "memory_root_anchor/1"
+EXTERNAL_ANCHOR_SCHEMA = "memory_root_anchor_external/1"
+EXTERNAL_MODE = "external"
 PROOF_SCHEMA = "memory_anchor_calendar_proof/1"
 
 _ROOT_DOMAIN = b"memory-root/v1\x00"
@@ -94,10 +116,119 @@ def root_manifest(entries: dict) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------
+# external root/index (SID-exported namespace_root mode)
+# --------------------------------------------------------------------------
+
+def _hex64(value: Any, field: str) -> str:
+    """A 64-hex digest, normalised to lowercase; anything else is malformed."""
+    if not isinstance(value, str) or len(value) != 64:
+        raise ValueError(f"{field} must be 64 hex chars, got {value!r}")
+    try:
+        raw = bytes.fromhex(value)
+    except ValueError:
+        raise ValueError(f"{field} must be 64 hex chars, got {value!r}") from None
+    if len(raw) != 32:
+        raise ValueError(f"{field} must be 64 hex chars, got {value!r}")
+    return value.lower()
+
+
+def normalize_external_index(
+    source: Any, namespace_root: Optional[str] = None
+) -> tuple[Optional[str], dict[str, dict[str, str]]]:
+    """Validate/normalise an externally supplied root + index. Fail closed.
+
+    Accepted shapes (the stated SID export shape and its dict twin):
+      {"namespace_root": <64-hex>, "entries": [{slug, d_tag, content_hash}]}
+      [{slug, d_tag, content_hash}, ...]
+      {slug: {"d_tag": <64-hex>, "content_hash": <64-hex>}, ...}
+    Returns (root_or_None, {slug: {d_tag, content_hash}} slug-sorted).
+    Raises ValueError on any malformed, duplicate, or unstamped input:
+    unknown keys, non-64-hex digests, invalid/duplicate slugs, or a
+    payload root that disagrees with an explicitly supplied root.
+    """
+    root: Optional[str] = (
+        _hex64(namespace_root, "namespace_root") if namespace_root is not None else None
+    )
+    entries: Any = source
+    if isinstance(source, dict) and ("entries" in source or "namespace_root" in source):
+        unknown = set(source) - {"namespace_root", "entries"}
+        if unknown:
+            raise ValueError(f"external payload has unknown keys: {sorted(unknown)}")
+        if "entries" not in source:
+            raise ValueError("external payload is missing 'entries'")
+        if "namespace_root" in source:
+            payload_root = _hex64(source["namespace_root"], "namespace_root")
+            if root is not None and payload_root != root:
+                raise ValueError("namespace_root disagrees with supplied root")
+            root = payload_root
+        entries = source["entries"]
+    index: dict[str, dict[str, str]] = {}
+    if isinstance(entries, dict):
+        items = [(slug, entry) for slug, entry in entries.items()]
+    elif isinstance(entries, (list, tuple)):
+        items = []
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {"slug", "d_tag", "content_hash"}:
+                raise ValueError(f"malformed external entry: {entry!r}")
+            items.append((entry["slug"], entry))
+    else:
+        raise ValueError(f"external index must be a list or dict, got {type(entries)!r}")
+    for slug, entry in items:
+        if not isinstance(slug, str) or not m.validate_slug(slug):
+            raise ValueError(f"invalid slug in external index: {slug!r}")
+        if slug in index:
+            raise ValueError(f"duplicate slug in external index: {slug!r}")
+        if not isinstance(entry, dict) or set(entry) - {"slug", "d_tag", "content_hash"}:
+            raise ValueError(f"malformed external entry for {slug!r}: {entry!r}")
+        if "d_tag" not in entry or "content_hash" not in entry:
+            raise ValueError(f"external entry for {slug!r} needs d_tag and content_hash")
+        index[slug] = {
+            "content_hash": _hex64(entry["content_hash"], "content_hash"),
+            "d_tag": _hex64(entry["d_tag"], "d_tag"),
+        }
+    return root, {slug: index[slug] for slug in sorted(index)}
+
+
+def sealed_content_hash(content: str) -> str:
+    """content_hash of a sealed event blob (minipae-side definition)."""
+    return hashlib.sha256(str(content).encode("utf-8")).hexdigest()
+
+
+def external_index_from_events(
+    events: list[dict], kc: bytes, *, expected_pubkey: Optional[str] = None
+) -> dict[str, dict[str, str]]:
+    """Index entries {slug: {d_tag, content_hash}} from raw events.
+
+    Signature-valid heads only (select_heads), tombstones omitted,
+    undecryptable heads skipped; with ``expected_pubkey``, heads signed
+    by anyone else are skipped before decoding. d_tag is minipae's
+    d_tag(slug, kc); content_hash is sha256 of the sealed content."""
+    out: dict[str, dict[str, str]] = {}
+    for ev in m.select_heads(events, kc).values():
+        if expected_pubkey is not None and ev.get("pubkey", "").lower() != expected_pubkey.lower():
+            continue
+        try:
+            body = m.decode_body(ev, kc)
+        except Exception:
+            continue
+        slug, value = body.get("slug"), body.get("value")
+        if slug and value is not None:
+            out[str(slug)] = {
+                "content_hash": sealed_content_hash(ev.get("content", "")),
+                "d_tag": m.d_tag(str(slug), kc),
+            }
+    return {slug: out[slug] for slug in sorted(out)}
+
+
+# --------------------------------------------------------------------------
 # anchor (issuance)
 # --------------------------------------------------------------------------
 
 def _anchor_header(anchor: dict) -> dict:
+    if anchor.get("schema") == EXTERNAL_ANCHOR_SCHEMA:
+        return {k: anchor[k] for k in
+                ("schema", "mode", "pubkey", "created_at", "root",
+                 "namespace_root", "entry_count", "index_sha256")}
     return {k: anchor[k] for k in
             ("schema", "pubkey", "created_at", "root", "entry_count", "manifest_sha256")}
 
@@ -106,26 +237,117 @@ def _anchor_digest(anchor: dict) -> bytes:
     return hashlib.sha256(_ANCHOR_DOMAIN + canonical(_anchor_header(anchor))).digest()
 
 
-def create_anchor(entries: dict, seckey: bytes, *, created_at: Optional[int] = None) -> dict:
-    """Anchor the root of ``entries`` under the agent key in ``seckey``."""
-    manifest = root_manifest(entries)
+def create_anchor(
+    entries: Optional[dict] = None,
+    seckey: bytes = b"",
+    *,
+    created_at: Optional[int] = None,
+    external_root: Optional[str] = None,
+    external_index: Any = None,
+) -> dict:
+    """Anchor memory under the agent key in ``seckey`` (BIP-340).
+
+    Internal mode (default, unchanged): ``entries`` is a live-entry dict
+    and the signed root is minipae's plaintext-leaf memory root.
+
+    External mode: pass BOTH ``external_root`` (SID's 64-hex
+    namespace_root) and ``external_index`` (see
+    normalize_external_index for accepted shapes) and no entries. The
+    signed root is then SID's digest verbatim — never recomputed from
+    or compared byte-equal to the internal root. Fails closed
+    (ValueError) on partial/unstamped/malformed external input and on
+    entries+external being mixed.
+    """
     sk = int.from_bytes(seckey, "big")
-    anchor = {
-        "schema": ANCHOR_SCHEMA,
-        "pubkey": m.pubkey_from_secret(sk).hex(),
-        "created_at": int(created_at if created_at is not None else time.time()),
-        "root": memory_root(entries),
-        "entry_count": len(manifest),
-        "manifest_sha256": hashlib.sha256(canonical(manifest)).hexdigest(),
-        "manifest": manifest,
-    }
+    at = int(created_at if created_at is not None else time.time())
+    if external_root is not None or external_index is not None:
+        if entries:
+            raise ValueError("entries and external_root/external_index are mutually exclusive")
+        if external_root is None or external_index is None:
+            raise ValueError("external anchoring needs BOTH external_root and external_index")
+        root, index = normalize_external_index(external_index, namespace_root=external_root)
+        if root is None:
+            raise ValueError("external anchoring needs a namespace_root")
+        anchor = {
+            "schema": EXTERNAL_ANCHOR_SCHEMA,
+            "mode": EXTERNAL_MODE,
+            "pubkey": m.pubkey_from_secret(sk).hex(),
+            "created_at": at,
+            "root": root,
+            "namespace_root": root,
+            "entry_count": len(index),
+            "index_sha256": hashlib.sha256(canonical(index)).hexdigest(),
+            "index": index,
+        }
+    else:
+        if entries is None:
+            raise ValueError("create_anchor needs entries or external_root+external_index")
+        manifest = root_manifest(entries)
+        anchor = {
+            "schema": ANCHOR_SCHEMA,
+            "pubkey": m.pubkey_from_secret(sk).hex(),
+            "created_at": at,
+            "root": memory_root(entries),
+            "entry_count": len(manifest),
+            "manifest_sha256": hashlib.sha256(canonical(manifest)).hexdigest(),
+            "manifest": manifest,
+        }
     anchor["sig"] = m.schnorr_sign(_anchor_digest(anchor), sk, secrets.token_bytes(32)).hex()
     return anchor
 
 
-def verify_anchor(anchor: Any, *, expected_pubkey: Optional[str] = None) -> bool:
-    """True only if schema, manifest hash, count and signature all check out."""
+def create_external_anchor(
+    payload: dict, seckey: bytes, *, created_at: Optional[int] = None
+) -> dict:
+    """Sign a SID export payload {namespace_root, entries:[{slug, d_tag,
+    content_hash}]}. Fail closed on any other shape."""
+    if not isinstance(payload, dict) or set(payload) != {"namespace_root", "entries"}:
+        raise ValueError(
+            "external payload must be exactly {namespace_root, entries}"
+        )
+    return create_anchor(
+        None, seckey, created_at=created_at,
+        external_root=payload["namespace_root"],
+        external_index=payload["entries"],
+    )
+
+
+def _verify_external_anchor(anchor: dict, expected_pubkey: Optional[str]) -> bool:
+    """External mode: the signature must bind SID's root + index exactly.
+
+    Minipae does NOT recompute SID's Merkle fold — the root is SID's
+    signed claim; what verification proves is that no field (root,
+    namespace_root, index, count, signer, time) was swapped afterwards."""
     try:
+        if anchor.get("mode") != EXTERNAL_MODE:
+            return False
+        root = _hex64(anchor["namespace_root"], "namespace_root")
+        if anchor["root"] != root:
+            return False
+        _, index = normalize_external_index(anchor["index"])
+        if anchor["index"] != index:
+            return False
+        if len(index) != anchor["entry_count"]:
+            return False
+        if hashlib.sha256(canonical(index)).hexdigest() != anchor["index_sha256"]:
+            return False
+        if expected_pubkey is not None and anchor["pubkey"].lower() != expected_pubkey.lower():
+            return False
+        return m.schnorr_verify(
+            _anchor_digest(anchor), bytes.fromhex(anchor["pubkey"]), bytes.fromhex(anchor["sig"])
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def verify_anchor(anchor: Any, *, expected_pubkey: Optional[str] = None) -> bool:
+    """True only if schema, manifest/index hash, count and signature check out.
+
+    Dispatches on schema: internal anchors are re-folded from their
+    leaves; external anchors verify against their signed index."""
+    try:
+        if isinstance(anchor, dict) and anchor.get("schema") == EXTERNAL_ANCHOR_SCHEMA:
+            return _verify_external_anchor(anchor, expected_pubkey)
         if not isinstance(anchor, dict) or anchor.get("schema") != ANCHOR_SCHEMA:
             return False
         manifest = anchor["manifest"]
@@ -164,7 +386,8 @@ def _calendar_message(anchor: dict, attested_at: int) -> bytes:
     body = {
         "anchor_digest": _anchor_digest(anchor).hex(),
         "root": anchor["root"],
-        "manifest_sha256": anchor["manifest_sha256"],
+        # internal: manifest hash; external: index hash (same message slot)
+        "manifest_sha256": anchor.get("manifest_sha256") or anchor["index_sha256"],
         "pubkey": anchor["pubkey"],
         "entry_count": anchor["entry_count"],
         "attested_at": int(attested_at),
@@ -247,6 +470,101 @@ def entries_from_events(
     return entries
 
 
+def _is_external_anchor(anchor: Any) -> bool:
+    return isinstance(anchor, dict) and anchor.get("schema") == EXTERNAL_ANCHOR_SCHEMA
+
+
+def _looks_like_external_index(value: Any) -> bool:
+    if isinstance(value, (list, tuple)):
+        return True
+    if not isinstance(value, dict):
+        return False
+    if "entries" in value or "namespace_root" in value:
+        return True
+    return all(
+        isinstance(v, dict) and ("d_tag" in v or "content_hash" in v)
+        for v in value.values()
+    )
+
+
+def recover_external_index(
+    recovered_index: Any,
+    anchor: dict,
+    proof: Optional[dict] = None,
+    *,
+    expected_agent_pubkey: Optional[str] = None,
+    expected_calendar_pubkey: Optional[str] = None,
+) -> dict:
+    """Prove a recovered SID-style index against an external anchor.
+
+    ``recovered_index`` is {slug: {d_tag, content_hash}} (or a payload /
+    entry list in the shapes ``normalize_external_index`` accepts).
+    Minipae does NOT recompute SID's Merkle fold: the anchored
+    ``namespace_root`` is taken as SID's signed claim, and recovery
+    proves the recovered index matches the signed index exactly —
+    missing, mismatched (d_tag or content_hash), and extra slugs are
+    named, never silently passed. Malformed recovered input fails
+    closed (``ok`` False, ``malformed`` named).
+    """
+    if not _is_external_anchor(anchor):
+        raise ValueError("recover_external_index needs an external anchor")
+    anchor_valid = verify_anchor(anchor, expected_pubkey=expected_agent_pubkey)
+    calendar_valid = None
+    if proof is not None:
+        calendar_valid = verify_calendar_proof(
+            proof, anchor, expected_calendar_pubkey=expected_calendar_pubkey
+        )
+    signed_index: dict = anchor.get("index", {}) if anchor_valid else {}
+    # even on a bad anchor signature, keep the signed index readable for
+    # naming purposes only if it normalises; ok stays False via anchor_valid
+    if not signed_index and isinstance(anchor.get("index"), dict):
+        try:
+            _, signed_index = normalize_external_index(anchor["index"])
+        except ValueError:
+            signed_index = {}
+    report: dict[str, Any] = {
+        "ok": False,
+        "mode": EXTERNAL_MODE,
+        "root": anchor.get("namespace_root"),
+        "anchored_root": anchor.get("namespace_root"),
+        "namespace_root": anchor.get("namespace_root"),
+        "root_recomputed": False,
+        "anchor_valid": bool(anchor_valid),
+        "calendar_valid": calendar_valid,
+        "recovered": [],
+        "missing": sorted(signed_index),
+        "mismatched": [],
+        "extra": [],
+    }
+    try:
+        _, recovered = normalize_external_index(
+            recovered_index, namespace_root=anchor.get("namespace_root")
+        )
+    except (ValueError, TypeError) as exc:
+        report["malformed"] = str(exc)
+        return report
+    recovered_slugs, missing, mismatched = [], [], []
+    for slug, entry in signed_index.items():
+        if slug not in recovered:
+            missing.append(slug)
+        elif recovered[slug] == entry:
+            recovered_slugs.append(slug)
+        else:
+            mismatched.append(slug)
+    report.update({
+        "recovered": sorted(recovered_slugs),
+        "missing": sorted(missing),
+        "mismatched": sorted(mismatched),
+        "extra": sorted(s for s in recovered if s not in signed_index),
+    })
+    report["ok"] = bool(
+        anchor_valid
+        and calendar_valid is not False
+        and not missing and not mismatched and not report["extra"]
+    )
+    return report
+
+
 def recover(
     recovered_entries: dict,
     anchor: dict,
@@ -257,10 +575,42 @@ def recover(
 ) -> dict:
     """Prove recovered memory against an anchor (and optional calendar proof).
 
+    Internal anchors: ``recovered_entries`` is a plaintext {slug: value}
+    dict and the recomputed plaintext root must equal the anchored root.
+    External anchors (option A): ``recovered_entries`` must be an index
+    {slug: {d_tag, content_hash}}; plaintext alone can never prove a
+    sealed content_hash, so it fails closed (use recover_from_events
+    for the events path).
+
     Returns a report; ``ok`` is True only when the anchor verifies, the
-    calendar proof (if given) verifies, the recomputed root equals the
-    anchored root, and nothing is missing, mismatched, or extra.
+    calendar proof (if given) verifies, the root/index checks out, and
+    nothing is missing, mismatched, or extra.
     """
+    if _is_external_anchor(anchor):
+        if _looks_like_external_index(recovered_entries):
+            return recover_external_index(
+                recovered_entries, anchor, proof,
+                expected_agent_pubkey=expected_agent_pubkey,
+                expected_calendar_pubkey=expected_calendar_pubkey,
+            )
+        rep = recover_external_index(
+            {}, anchor, proof,
+            expected_agent_pubkey=expected_agent_pubkey,
+            expected_calendar_pubkey=expected_calendar_pubkey,
+        )
+        rep["error"] = (
+            "plaintext entries cannot prove a sealed content_hash; "
+            "pass an index {slug:{d_tag,content_hash}} or use recover_from_events"
+        )
+        live = _live_entries(recovered_entries) if isinstance(recovered_entries, dict) else {}
+        signed = set(anchor.get("index", {}))
+        present = set(live)
+        rep["mismatched"] = sorted(present & signed)
+        rep["missing"] = sorted(signed - present)
+        rep["extra"] = sorted(present - signed)
+        rep["recovered"] = []
+        rep["ok"] = False
+        return rep
     live = _live_entries(recovered_entries)
     manifest = anchor.get("manifest", {}) if isinstance(anchor, dict) else {}
     recovered, missing, mismatched = [], [], []
@@ -287,8 +637,10 @@ def recover(
     )
     return {
         "ok": bool(ok),
+        "mode": "internal",
         "root": root,
         "anchored_root": anchor.get("root") if isinstance(anchor, dict) else None,
+        "root_recomputed": True,
         "anchor_valid": bool(anchor_valid),
         "calendar_valid": calendar_valid,
         "recovered": sorted(recovered),
@@ -310,7 +662,9 @@ def recover_from_events(
     the anchored agent reported as ``foreign`` and failing the proof."""
     heads = m.select_heads(events, kc)
     entries: dict = {}
+    index: dict[str, dict[str, str]] = {}
     foreign: list[str] = []
+    external = _is_external_anchor(anchor)
     agent_pub = (anchor.get("pubkey") or "").lower() if isinstance(anchor, dict) else ""
     for ev in heads.values():
         # signer check BEFORE decode: a foreign head cannot decrypt under
@@ -327,7 +681,15 @@ def recover_from_events(
         if not slug or value is None:
             continue
         entries[str(slug)] = value
-    report = recover(entries, anchor, proof, **kw)
+        if external:
+            index[str(slug)] = {
+                "content_hash": sealed_content_hash(ev.get("content", "")),
+                "d_tag": m.d_tag(str(slug), kc),
+            }
+    if external:
+        report = recover_external_index(index, anchor, proof, **kw)
+    else:
+        report = recover(entries, anchor, proof, **kw)
     report["foreign"] = sorted(set(foreign))
     if foreign:
         report["ok"] = False

@@ -282,5 +282,210 @@ class TestRecoveryFromEvents(_AnchorCase):
         self.assertEqual(rep["foreign"], [foreign["id"]])
 
 
+class TestExternalRoot(_AnchorCase):
+    """Option A (Bino-routed SID decision): the anchor signs SID's
+    namespace_root + index manifest verbatim. Minipae never recomputes
+    SID's Merkle fold and never byte-compares the two roots. Shapes:
+    {namespace_root: 64-hex, entries: [{slug, d_tag, content_hash}]}."""
+
+    def setUp(self):
+        super().setUp()
+        self.owner_pk = m.pubkey_from_secret(int.from_bytes(_key(), "big"))
+        self.kc = m.conversation_key(self.sk, self.owner_pk)
+        self.events = [
+            m.build_event(s, {"slug": s, "value": v}, self.sk, self.owner_pk)
+            for s, v in ENTRIES.items()
+        ]
+        self.index = ma.external_index_from_events(
+            self.events, self.kc, expected_pubkey=self.pk.hex()
+        )
+        self.assertEqual(sorted(self.index), sorted(ENTRIES))
+        # a SID-style root: any 64-hex digest; minipae must not recompute it
+        self.namespace_root = __import__("hashlib").sha256(b"sid-root-seed").hexdigest()
+        self.payload = {
+            "namespace_root": self.namespace_root,
+            "entries": [
+                {"slug": s, **self.index[s]} for s in sorted(self.index)
+            ],
+        }
+        self.ext_anchor = ma.create_external_anchor(
+            self.payload, self.sk, created_at=1762600100
+        )
+        self.ext_proof = ma.create_calendar_proof(
+            self.ext_anchor, self.cal_sk, attested_at=1762600200
+        )
+
+    def test_external_anchor_signs_sid_root_verbatim_and_verifies(self):
+        a = self.ext_anchor
+        self.assertEqual(a["schema"], ma.EXTERNAL_ANCHOR_SCHEMA)
+        self.assertEqual(a["mode"], "external")
+        self.assertEqual(a["root"], self.namespace_root)
+        self.assertEqual(a["namespace_root"], self.namespace_root)
+        self.assertEqual(a["index"], self.index)
+        self.assertEqual(a["entry_count"], len(ENTRIES))
+        # the two roots differ by construction and are never equal-compared
+        self.assertNotEqual(a["root"], self.anchor["root"])
+        self.assertTrue(ma.verify_anchor(a))
+        self.assertTrue(ma.verify_anchor(a, expected_pubkey=self.pk.hex()))
+        self.assertFalse(ma.verify_anchor(a, expected_pubkey="00" * 32))
+        # minipae calendar proof still binds it (minipae format only; it
+        # must never be copied into a SID cert time.ots_proof claim)
+        self.assertTrue(ma.verify_calendar_proof(self.ext_proof, a))
+        self.assertNotIn("ots_proof", json.dumps(self.ext_proof))
+
+    def test_external_tampers_fail(self):
+        slug = next(iter(self.ext_anchor["index"]))
+        for mutate in (
+            lambda a: a.__setitem__("root", "00" * 32),
+            lambda a: a.__setitem__("namespace_root", "00" * 32),
+            lambda a: a["index"].__setitem__(
+                slug, {**a["index"][slug], "content_hash": "00" * 32}),
+            lambda a: a["index"].__setitem__(
+                "mem/oneagent/extra/x",
+                {"d_tag": "11" * 32, "content_hash": "22" * 32}),
+            lambda a: a.__setitem__("entry_count", a["entry_count"] + 1),
+            lambda a: a.__setitem__("created_at", a["created_at"] + 1),
+            lambda a: a.__setitem__("sig", "00" * 64),
+            lambda a: a.__setitem__("pubkey", self.cal_pk),
+            lambda a: a.__setitem__("index_sha256", "00" * 32),
+            lambda a: a.__setitem__("mode", "internal"),
+            lambda a: a.__setitem__("schema", ma.ANCHOR_SCHEMA),
+        ):
+            bad = copy.deepcopy(self.ext_anchor)
+            mutate(bad)
+            self.assertFalse(ma.verify_anchor(bad), bad)
+
+    def test_malformed_or_partial_external_input_fails_closed(self):
+        good_entry = self.payload["entries"][0]
+        bad_payloads = [
+            {"namespace_root": "xyz", "entries": []},
+            {"namespace_root": "00" * 16, "entries": []},
+            {"namespace_root": self.namespace_root},  # unstamped: no entries
+            {"entries": []},  # unstamped: no root
+            {**self.payload, "surprise": 1},
+            {"namespace_root": self.namespace_root,
+             "entries": [good_entry, dict(good_entry)]},  # duplicate slug
+            {"namespace_root": self.namespace_root,
+             "entries": [{**good_entry, "content_hash": "zz" * 32}]},
+            {"namespace_root": self.namespace_root,
+             "entries": [{k: v for k, v in good_entry.items() if k != "d_tag"}]},
+            {"namespace_root": self.namespace_root,
+             "entries": [{**good_entry, "slug": "mem/UPPER/bad"}]},
+            {"namespace_root": self.namespace_root,
+             "entries": [{**good_entry, "extra_key": "11" * 32}]},
+            "not-a-payload",
+        ]
+        for p in bad_payloads:
+            with self.assertRaises(ValueError, msg=repr(p)):
+                ma.create_external_anchor(p, self.sk)
+        # create_anchor: partial or mixed external input refuses
+        with self.assertRaises(ValueError):
+            ma.create_anchor(None, self.sk, external_root=self.namespace_root)
+        with self.assertRaises(ValueError):
+            ma.create_anchor(None, self.sk, external_index=self.index)
+        with self.assertRaises(ValueError):
+            ma.create_anchor(ENTRIES, self.sk, external_root=self.namespace_root,
+                             external_index=self.index)
+        with self.assertRaises(ValueError):
+            ma.create_anchor(None, self.sk)
+
+    def test_uppercase_hex_is_normalised_not_accepted_verbatim(self):
+        payload = copy.deepcopy(self.payload)
+        payload["namespace_root"] = payload["namespace_root"].upper()
+        a = ma.create_external_anchor(payload, self.sk, created_at=1762600100)
+        self.assertEqual(a["namespace_root"], self.namespace_root)
+        self.assertTrue(ma.verify_anchor(a))
+
+    def test_recover_external_index_exact_and_named_failures(self):
+        anchor = json.loads(json.dumps(self.ext_anchor))
+        proof = json.loads(json.dumps(self.ext_proof))
+        rep = ma.recover_external_index(
+            self.index, anchor, proof,
+            expected_agent_pubkey=self.pk.hex(),
+            expected_calendar_pubkey=self.cal_pk)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["mode"], "external")
+        self.assertFalse(rep["root_recomputed"])
+        self.assertEqual(rep["recovered"], sorted(ENTRIES))
+        # recover() dispatches on the external schema too
+        self.assertTrue(ma.recover(dict(self.index), anchor, proof)["ok"])
+        # missing
+        partial = dict(self.index)
+        partial.pop("mem/oneagent/profile/display-name")
+        rep = ma.recover_external_index(partial, anchor)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["missing"], ["mem/oneagent/profile/display-name"])
+        # mismatched content_hash and d_tag are both named by slug
+        for field in ("content_hash", "d_tag"):
+            tampered = copy.deepcopy(self.index)
+            slug = "mem/oneagent/profile/display-name"
+            tampered[slug] = {**tampered[slug], field: "00" * 32}
+            rep = ma.recover_external_index(tampered, anchor)
+            self.assertFalse(rep["ok"], field)
+            self.assertEqual(rep["mismatched"], [slug], field)
+        # extra
+        extra = dict(self.index)
+        extra["mem/oneagent/unexpected/x"] = {
+            "d_tag": "11" * 32, "content_hash": "22" * 32}
+        rep = ma.recover_external_index(extra, anchor)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["extra"], ["mem/oneagent/unexpected/x"])
+        # malformed recovered input fails closed, never silently ok
+        rep = ma.recover_external_index({"mem/oneagent/profile/display-name": "Ada"}, anchor)
+        self.assertFalse(rep["ok"])
+        self.assertIn("malformed", rep)
+
+    def test_plaintext_cannot_recover_against_external_anchor(self):
+        rep = ma.recover(ENTRIES, self.ext_anchor)
+        self.assertFalse(rep["ok"], rep)
+        self.assertEqual(rep["recovered"], [])
+        self.assertIn("content_hash", rep["error"])
+        # and an external index cannot recover against the internal anchor
+        with self.assertRaises(ValueError):
+            ma.recover_external_index(self.index, self.anchor)
+
+    def test_recover_from_events_against_external_anchor(self):
+        rep = ma.recover_from_events(
+            self.events, self.kc, self.ext_anchor, self.ext_proof,
+            expected_agent_pubkey=self.pk.hex(),
+            expected_calendar_pubkey=self.cal_pk)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["foreign"], [])
+        # tampered value changes the sealed content -> mismatched by slug
+        # (only that one event is rebuilt: sealed blobs are stored, not
+        # re-encrypted, and encryption is randomised per build)
+        tampered = list(self.events)
+        for i, ev in enumerate(tampered):
+            body = m.decode_body(ev, self.kc)
+            if body.get("slug", "").endswith("display-name"):
+                tampered[i] = m.build_event(
+                    body["slug"], {"slug": body["slug"], "value": "Mallory"},
+                    self.sk, self.owner_pk)
+        rep = ma.recover_from_events(tampered, self.kc, self.ext_anchor)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["mismatched"], ["mem/oneagent/profile/display-name"])
+        # missing event -> missing by slug
+        rep = ma.recover_from_events(self.events[:-1], self.kc, self.ext_anchor)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["missing"], [sorted(ENTRIES)[-1]])
+        # foreign signer -> named event id, proof fails
+        foreign = m.build_event(
+            "mem/oneagent/profile/display-name",
+            {"slug": "mem/oneagent/profile/display-name", "value": "Ada"},
+            _key(), self.owner_pk)
+        rep = ma.recover_from_events(
+            self.events + [foreign], self.kc, self.ext_anchor)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["foreign"], [foreign["id"]])
+
+    def test_empty_external_index_anchors_and_recovers(self):
+        a = ma.create_external_anchor(
+            {"namespace_root": "ab" * 32, "entries": []}, self.sk)
+        self.assertEqual(a["entry_count"], 0)
+        self.assertTrue(ma.verify_anchor(a))
+        self.assertTrue(ma.recover_external_index({}, a)["ok"])
+        self.assertTrue(ma.recover_from_events([], self.kc, a)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
