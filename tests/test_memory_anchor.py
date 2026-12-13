@@ -283,10 +283,13 @@ class TestRecoveryFromEvents(_AnchorCase):
 
 
 class TestExternalRoot(_AnchorCase):
-    """Option A (Bino-routed SID decision): the anchor signs SID's
-    namespace_root + index manifest verbatim. Minipae never recomputes
-    SID's Merkle fold and never byte-compares the two roots. Shapes:
-    {namespace_root: 64-hex, entries: [{slug, d_tag, content_hash}]}."""
+    """Option A (Bino-routed SID decision; export shape published in
+    sid-memory-adapters 1a673f6): the anchor signs SID's namespace_root
+    + index manifest verbatim. Minipae never recomputes SID's Merkle
+    fold and never byte-compares the two roots. Shape exactly:
+    {namespace_root: 64-hex, ns_id: 16-hex, count: int,
+     entries: {slug: {d_tag: 64-hex, content_hash: 64-hex}}} slug-sorted,
+    live engrams only; content_hash = sha256(sealed stored blob)."""
 
     def setUp(self):
         super().setUp()
@@ -302,11 +305,12 @@ class TestExternalRoot(_AnchorCase):
         self.assertEqual(sorted(self.index), sorted(ENTRIES))
         # a SID-style root: any 64-hex digest; minipae must not recompute it
         self.namespace_root = __import__("hashlib").sha256(b"sid-root-seed").hexdigest()
+        self.ns_id = "0123456789abcdef"
         self.payload = {
             "namespace_root": self.namespace_root,
-            "entries": [
-                {"slug": s, **self.index[s]} for s in sorted(self.index)
-            ],
+            "ns_id": self.ns_id,
+            "count": len(self.index),
+            "entries": {s: dict(self.index[s]) for s in sorted(self.index)},
         }
         self.ext_anchor = ma.create_external_anchor(
             self.payload, self.sk, created_at=1762600100
@@ -322,6 +326,8 @@ class TestExternalRoot(_AnchorCase):
         self.assertEqual(a["root"], self.namespace_root)
         self.assertEqual(a["namespace_root"], self.namespace_root)
         self.assertEqual(a["index"], self.index)
+        self.assertEqual(a["ns_id"], self.ns_id)
+        self.assertEqual(a["count"], len(ENTRIES))
         self.assertEqual(a["entry_count"], len(ENTRIES))
         # the two roots differ by construction and are never equal-compared
         self.assertNotEqual(a["root"], self.anchor["root"])
@@ -344,6 +350,8 @@ class TestExternalRoot(_AnchorCase):
                 "mem/oneagent/extra/x",
                 {"d_tag": "11" * 32, "content_hash": "22" * 32}),
             lambda a: a.__setitem__("entry_count", a["entry_count"] + 1),
+            lambda a: a.__setitem__("ns_id", "fedcba9876543210"),
+            lambda a: a.__setitem__("count", a["count"] + 1),
             lambda a: a.__setitem__("created_at", a["created_at"] + 1),
             lambda a: a.__setitem__("sig", "00" * 64),
             lambda a: a.__setitem__("pubkey", self.cal_pk),
@@ -356,23 +364,34 @@ class TestExternalRoot(_AnchorCase):
             self.assertFalse(ma.verify_anchor(bad), bad)
 
     def test_malformed_or_partial_external_input_fails_closed(self):
-        good_entry = self.payload["entries"][0]
+        slug0 = sorted(self.index)[0]
+        good_entry = self.payload["entries"][slug0]
+        def P(entries, **kw):
+            d = {"namespace_root": self.namespace_root, "ns_id": self.ns_id,
+                 "count": len(entries) if isinstance(entries, dict) else 1,
+                 "entries": entries}
+            d.update(kw)
+            return d
         bad_payloads = [
-            {"namespace_root": "xyz", "entries": []},
-            {"namespace_root": "00" * 16, "entries": []},
-            {"namespace_root": self.namespace_root},  # unstamped: no entries
-            {"entries": []},  # unstamped: no root
+            P({}, namespace_root="xyz"),
+            P({}, namespace_root="00" * 16),
+            {"namespace_root": self.namespace_root},  # unstamped: no entries/ns_id/count
+            {"entries": {}},  # unstamped: no root
+            {k: v for k, v in self.payload.items() if k != "ns_id"},
+            {k: v for k, v in self.payload.items() if k != "count"},
             {**self.payload, "surprise": 1},
-            {"namespace_root": self.namespace_root,
-             "entries": [good_entry, dict(good_entry)]},  # duplicate slug
-            {"namespace_root": self.namespace_root,
-             "entries": [{**good_entry, "content_hash": "zz" * 32}]},
-            {"namespace_root": self.namespace_root,
-             "entries": [{k: v for k, v in good_entry.items() if k != "d_tag"}]},
-            {"namespace_root": self.namespace_root,
-             "entries": [{**good_entry, "slug": "mem/UPPER/bad"}]},
-            {"namespace_root": self.namespace_root,
-             "entries": [{**good_entry, "extra_key": "11" * 32}]},
+            P(self.payload["entries"], count=len(self.index) + 1),  # count lie
+            P(self.payload["entries"], count=True),
+            P(self.payload["entries"], count="3"),
+            P(self.payload["entries"], ns_id="xyz"),
+            P(self.payload["entries"], ns_id="00" * 16),  # 32 hex, not 16
+            P(self.payload["entries"], ns_id=1234567890123456),
+            # old guessed list shape is NOT the published SID shape
+            P([{"slug": slug0, **good_entry}]),
+            P({slug0: {**good_entry, "content_hash": "zz" * 32}}),
+            P({slug0: {k: v for k, v in good_entry.items() if k != "d_tag"}}),
+            P({"mem/UPPER/bad": good_entry}),
+            P({slug0: {**good_entry, "extra_key": "11" * 32}}),
             "not-a-payload",
         ]
         for p in bad_payloads:
@@ -479,12 +498,57 @@ class TestExternalRoot(_AnchorCase):
         self.assertEqual(rep["foreign"], [foreign["id"]])
 
     def test_empty_external_index_anchors_and_recovers(self):
+        # SID empty-namespace semantics: root = sha256("sidmem/empty-root")
+        import hashlib as _hl
+        empty_root = _hl.sha256(b"sidmem/empty-root").hexdigest()
         a = ma.create_external_anchor(
-            {"namespace_root": "ab" * 32, "entries": []}, self.sk)
+            {"namespace_root": empty_root, "ns_id": self.ns_id,
+             "count": 0, "entries": {}}, self.sk)
         self.assertEqual(a["entry_count"], 0)
+        self.assertEqual(a["count"], 0)
+        self.assertEqual(a["ns_id"], self.ns_id)
         self.assertTrue(ma.verify_anchor(a))
         self.assertTrue(ma.recover_external_index({}, a)["ok"])
         self.assertTrue(ma.recover_from_events([], self.kc, a)["ok"])
+
+    def test_recover_from_full_sid_export_payload(self):
+        # recovery accepts SID's exact anchor_export shape, not just a
+        # bare index, and a foreign ns_id / lying count fail closed
+        rep = ma.recover_external_index(self.payload, self.ext_anchor)
+        self.assertTrue(rep["ok"], rep)
+        foreign = copy.deepcopy(self.payload)
+        foreign["ns_id"] = "fedcba9876543210"
+        rep = ma.recover_external_index(foreign, self.ext_anchor)
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("ns_id", rep.get("malformed", ""))
+        lying = copy.deepcopy(self.payload)
+        lying["count"] = lying["count"] + 1
+        rep = ma.recover_external_index(lying, self.ext_anchor)
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("malformed", rep)
+
+    def test_create_anchor_extracts_ns_id_from_full_payload(self):
+        a = ma.create_anchor(None, self.sk,
+                             external_root=self.namespace_root,
+                             external_index=self.payload)
+        self.assertEqual(a["ns_id"], self.ns_id)
+        self.assertEqual(a["count"], len(ENTRIES))
+        self.assertTrue(ma.verify_anchor(a))
+        with self.assertRaises(ValueError):
+            ma.create_anchor(None, self.sk,
+                             external_root=self.namespace_root,
+                             external_index=self.payload,
+                             ns_id="fedcba9876543210")
+
+    def test_legacy_external_anchor_without_ns_id_still_verifies(self):
+        # anchors minted under the pre-publication shape (943f2fa) carry
+        # no ns_id/count binding and must keep verifying
+        a = ma.create_anchor(None, self.sk,
+                             external_root=self.namespace_root,
+                             external_index=self.index)
+        self.assertIsNone(a["ns_id"])
+        self.assertTrue(ma.verify_anchor(a))
+        self.assertTrue(ma.recover_external_index(self.index, a)["ok"])
 
 
 if __name__ == "__main__":

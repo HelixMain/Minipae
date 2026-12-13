@@ -40,17 +40,24 @@ the decoded live entries into the same recovery check.
 
 External-root mode (option A, routed via Bino): SID computes a
 ``namespace_root`` — a Merkle root over sha256(d_tag:content_hash) of its
-sealed blobs — and exports ``{namespace_root: 64-hex, entries:
-[{slug, d_tag, content_hash}]}``. That root and the internal plaintext
+sealed blobs — and exports exactly ``{namespace_root: 64-hex,
+ns_id: 16-hex, count: int, entries: {slug: {d_tag, content_hash}}}``
+(slug-sorted, live engrams only; see create_external_anchor). That
+root and the internal plaintext
 root above differ BY CONSTRUCTION and must never be compared byte-equal.
 In external mode the anchor instead signs SID's supplied root digest +
 index manifest (slug -> {d_tag, content_hash}); verification checks the
 signature binds exactly those inputs (minipae does not recompute SID's
 Merkle fold), and recovery checks a recovered index against the signed
-manifest. On the events path an index entry is derived as
+manifest. SID's published export shape (sid-memory-adapters 1a673f6) is exactly
+{namespace_root: 64-hex, ns_id: 16-hex, count: int,
+ entries: {slug: {d_tag, content_hash}}} slug-sorted, live engrams
+only; content_hash = sha256(sealed stored blob) as recorded on the
+put path (never plaintext), and an empty namespace exports
+namespace_root = sha256("sidmem/empty-root"), entries {}, count 0.
+On the events path an index entry is derived as
 d_tag = minipae d_tag(slug, kc), content_hash = sha256(event content
-utf-8) — a minipae-side definition pending SID confirmation via Bino;
-any mismatch there is flagged to Bino, not guessed further.
+utf-8) — the same sealed-blob hash SID records.
 
 HARD RULE: a minipae calendar proof must never be copied into a SID
 certificate ``time.ots_proof`` / ``anchored=true`` claim. Real
@@ -132,26 +139,46 @@ def _hex64(value: Any, field: str) -> str:
     return value.lower()
 
 
+def _hex16(value: Any, field: str) -> str:
+    """A 16-hex namespace id, normalised to lowercase; else malformed."""
+    if not isinstance(value, str) or len(value) != 16:
+        raise ValueError(f"{field} must be 16 hex chars, got {value!r}")
+    try:
+        raw = bytes.fromhex(value)
+    except ValueError:
+        raise ValueError(f"{field} must be 16 hex chars, got {value!r}") from None
+    if len(raw) != 8:
+        raise ValueError(f"{field} must be 16 hex chars, got {value!r}")
+    return value.lower()
+
+
 def normalize_external_index(
     source: Any, namespace_root: Optional[str] = None
 ) -> tuple[Optional[str], dict[str, dict[str, str]]]:
     """Validate/normalise an externally supplied root + index. Fail closed.
 
-    Accepted shapes (the stated SID export shape and its dict twin):
-      {"namespace_root": <64-hex>, "entries": [{slug, d_tag, content_hash}]}
+    Accepted shapes (SID's published export shape and its twins):
+      {"namespace_root": <64-hex>, "ns_id": <16-hex>, "count": <int>,
+       "entries": {slug: {"d_tag": <64-hex>, "content_hash": <64-hex>}}}
+      {"namespace_root": <64-hex>, "entries": {slug: {...}, ...}}
       [{slug, d_tag, content_hash}, ...]
       {slug: {"d_tag": <64-hex>, "content_hash": <64-hex>}, ...}
     Returns (root_or_None, {slug: {d_tag, content_hash}} slug-sorted).
     Raises ValueError on any malformed, duplicate, or unstamped input:
-    unknown keys, non-64-hex digests, invalid/duplicate slugs, or a
-    payload root that disagrees with an explicitly supplied root.
+    unknown keys, non-64-hex digests, bad ns_id, a count that disagrees
+    with the entry count, invalid/duplicate slugs, or a payload root
+    that disagrees with an explicitly supplied root.
     """
     root: Optional[str] = (
         _hex64(namespace_root, "namespace_root") if namespace_root is not None else None
     )
     entries: Any = source
-    if isinstance(source, dict) and ("entries" in source or "namespace_root" in source):
-        unknown = set(source) - {"namespace_root", "entries"}
+    payload_count: Optional[int] = None
+    if isinstance(source, dict) and (
+        "entries" in source or "namespace_root" in source
+        or "ns_id" in source or "count" in source
+    ):
+        unknown = set(source) - {"namespace_root", "entries", "ns_id", "count"}
         if unknown:
             raise ValueError(f"external payload has unknown keys: {sorted(unknown)}")
         if "entries" not in source:
@@ -161,6 +188,13 @@ def normalize_external_index(
             if root is not None and payload_root != root:
                 raise ValueError("namespace_root disagrees with supplied root")
             root = payload_root
+        if "ns_id" in source:
+            _hex16(source["ns_id"], "ns_id")
+        if "count" in source:
+            c = source["count"]
+            if not isinstance(c, int) or isinstance(c, bool) or c < 0:
+                raise ValueError(f"count must be a non-negative int, got {c!r}")
+            payload_count = c
         entries = source["entries"]
     index: dict[str, dict[str, str]] = {}
     if isinstance(entries, dict):
@@ -186,11 +220,14 @@ def normalize_external_index(
             "content_hash": _hex64(entry["content_hash"], "content_hash"),
             "d_tag": _hex64(entry["d_tag"], "d_tag"),
         }
+    if payload_count is not None and payload_count != len(index):
+        raise ValueError(
+            f"count {payload_count} disagrees with {len(index)} entries")
     return root, {slug: index[slug] for slug in sorted(index)}
 
 
 def sealed_content_hash(content: str) -> str:
-    """content_hash of a sealed event blob (minipae-side definition)."""
+    """content_hash: sha256 of the sealed stored blob (SID semantics)."""
     return hashlib.sha256(str(content).encode("utf-8")).hexdigest()
 
 
@@ -226,9 +263,15 @@ def external_index_from_events(
 
 def _anchor_header(anchor: dict) -> dict:
     if anchor.get("schema") == EXTERNAL_ANCHOR_SCHEMA:
-        return {k: anchor[k] for k in
-                ("schema", "mode", "pubkey", "created_at", "root",
-                 "namespace_root", "entry_count", "index_sha256")}
+        header = {k: anchor[k] for k in
+                  ("schema", "mode", "pubkey", "created_at", "root",
+                   "namespace_root", "entry_count", "index_sha256")}
+        # SID export fields are bound when present (anchors minted
+        # before the published shape lacked them and still verify)
+        for k in ("ns_id", "count"):
+            if k in anchor:
+                header[k] = anchor[k]
+        return header
     return {k: anchor[k] for k in
             ("schema", "pubkey", "created_at", "root", "entry_count", "manifest_sha256")}
 
@@ -244,6 +287,7 @@ def create_anchor(
     created_at: Optional[int] = None,
     external_root: Optional[str] = None,
     external_index: Any = None,
+    ns_id: Optional[str] = None,
 ) -> dict:
     """Anchor memory under the agent key in ``seckey`` (BIP-340).
 
@@ -268,18 +312,31 @@ def create_anchor(
         root, index = normalize_external_index(external_index, namespace_root=external_root)
         if root is None:
             raise ValueError("external anchoring needs a namespace_root")
+        # a full SID export passed as external_index carries its own
+        # ns_id; an explicit ns_id argument must agree with it
+        payload_ns_id = None
+        if isinstance(external_index, dict) and "ns_id" in external_index:
+            payload_ns_id = _hex16(external_index["ns_id"], "ns_id")
+        if ns_id is not None:
+            ns_id = _hex16(ns_id, "ns_id")
+            if payload_ns_id is not None and payload_ns_id != ns_id:
+                raise ValueError("ns_id disagrees with external_index payload ns_id")
         anchor = {
             "schema": EXTERNAL_ANCHOR_SCHEMA,
             "mode": EXTERNAL_MODE,
+            "ns_id": ns_id if ns_id is not None else payload_ns_id,
             "pubkey": m.pubkey_from_secret(sk).hex(),
             "created_at": at,
             "root": root,
             "namespace_root": root,
             "entry_count": len(index),
+            "count": len(index),
             "index_sha256": hashlib.sha256(canonical(index)).hexdigest(),
             "index": index,
         }
     else:
+        if ns_id is not None:
+            raise ValueError("ns_id is only meaningful in external mode")
         if entries is None:
             raise ValueError("create_anchor needs entries or external_root+external_index")
         manifest = root_manifest(entries)
@@ -299,16 +356,26 @@ def create_anchor(
 def create_external_anchor(
     payload: dict, seckey: bytes, *, created_at: Optional[int] = None
 ) -> dict:
-    """Sign a SID export payload {namespace_root, entries:[{slug, d_tag,
-    content_hash}]}. Fail closed on any other shape."""
-    if not isinstance(payload, dict) or set(payload) != {"namespace_root", "entries"}:
+    """Sign a SID MinipaeMemoryProvider.anchor_export payload exactly:
+    {namespace_root: 64-hex, ns_id: 16-hex, count: int,
+     entries: {slug: {d_tag, content_hash}}}.
+    Fail closed on any other shape (count must match the entries)."""
+    if not isinstance(payload, dict) or set(payload) != {
+            "namespace_root", "ns_id", "count", "entries"}:
         raise ValueError(
-            "external payload must be exactly {namespace_root, entries}"
+            "external payload must be exactly "
+            "{namespace_root, ns_id, count, entries}"
         )
+    if not isinstance(payload["entries"], dict):
+        raise ValueError("entries must be a slug dict, as in the SID export")
+    c = payload["count"]
+    if not isinstance(c, int) or isinstance(c, bool) or c != len(payload["entries"]):
+        raise ValueError(f"count must equal the entry count, got {c!r}")
     return create_anchor(
         None, seckey, created_at=created_at,
         external_root=payload["namespace_root"],
         external_index=payload["entries"],
+        ns_id=payload["ns_id"],
     )
 
 
@@ -328,6 +395,11 @@ def _verify_external_anchor(anchor: dict, expected_pubkey: Optional[str]) -> boo
         if anchor["index"] != index:
             return False
         if len(index) != anchor["entry_count"]:
+            return False
+        if "ns_id" in anchor and anchor["ns_id"] is not None:
+            if _hex16(anchor["ns_id"], "ns_id") != anchor["ns_id"]:
+                return False
+        if "count" in anchor and anchor["count"] != len(index):
             return False
         if hashlib.sha256(canonical(index)).hexdigest() != anchor["index_sha256"]:
             return False
@@ -479,7 +551,8 @@ def _looks_like_external_index(value: Any) -> bool:
         return True
     if not isinstance(value, dict):
         return False
-    if "entries" in value or "namespace_root" in value:
+    if ("entries" in value or "namespace_root" in value
+            or "ns_id" in value or "count" in value):
         return True
     return all(
         isinstance(v, dict) and ("d_tag" in v or "content_hash" in v)
@@ -543,6 +616,18 @@ def recover_external_index(
     except (ValueError, TypeError) as exc:
         report["malformed"] = str(exc)
         return report
+    # a full SID export must also agree with the anchor on ns_id/count
+    # (normalize_external_index only checks them against themselves)
+    if isinstance(recovered_index, dict):
+        if "ns_id" in recovered_index and anchor.get("ns_id"):
+            if _hex16(recovered_index["ns_id"], "ns_id") != str(anchor["ns_id"]).lower():
+                report["malformed"] = "ns_id disagrees with anchored ns_id"
+                return report
+        if "count" in recovered_index and isinstance(recovered_index.get("count"), int):
+            anchored_count = anchor.get("count", anchor.get("entry_count"))
+            if anchored_count is not None and recovered_index["count"] != anchored_count:
+                report["malformed"] = "count disagrees with anchored count"
+                return report
     recovered_slugs, missing, mismatched = [], [], []
     for slug, entry in signed_index.items():
         if slug not in recovered:
