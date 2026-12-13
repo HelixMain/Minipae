@@ -1,0 +1,334 @@
+"""memory_anchor — anchor a memory root, then PROVE recovery from it.
+
+Round 4 (SID spec §26-28, locked order 12), minipae side only. The SID-side
+interface is routed through Bino and deliberately not guessed here; what
+minipae owns is the memory-side guarantee:
+
+    issuance:   entries ──► memory root ──► signed anchor ──► calendar proof
+    recovery:   recovered entries/events ──► recomputed root ──► must match
+                the anchor (signature, root, per-slug leaves) and the
+                calendar attestation ──► recovered / missing / mismatched /
+                extra, explicitly. "Mostly recovered" is a failing report,
+                never a silent partial success.
+
+Definitions (all canonical JSON/sha256, same conventions as signed_records):
+
+    leaf(slug, value) = sha256(b"memory-root/v1\\x00leaf\\x00" || slug || 0x00
+                               || canonical(value))
+    root              = sha256(b"memory-root/v1\\x00root\\x00" || count
+                               || leaf_1 || ... || leaf_n)   (slug-sorted)
+
+Tombstones (value None) are absent memory: they never enter a root, on
+either the issuance or the recovery side, so both sides agree by
+construction rather than by convention.
+
+The anchor is the agent's BIP-340 signature over {root, manifest hash,
+entry count, signer pubkey, created_at} — swapping any of them breaks
+verification. The calendar proof is the OpenTimestamps-shaped step in
+minipae's own format: a detached attestation, signed by a calendar key,
+over the anchor digest and an attested time. It carries the same
+information as an OTS calendar stamp (this root digest existed by this
+time, per this calendar) without claiming OTS wire interop: speaking the
+real OpenTimestamps protocol to a public calendar is the SID-side
+interface, pending Bino's routing.
+
+Recovery inputs may be a plain recovered-entry dict (an exported bundle,
+a fresh ScopedClient.list(), …) or raw relay events: the events path runs
+minipae's own read path (select_heads signature check → decode_body),
+refuses heads signed by anyone other than the anchored agent, and feeds
+the decoded live entries into the same recovery check.
+"""
+from __future__ import annotations
+
+import hashlib
+import secrets
+import time
+from typing import Any, Optional
+
+import minipae as m
+
+ANCHOR_SCHEMA = "memory_root_anchor/1"
+PROOF_SCHEMA = "memory_anchor_calendar_proof/1"
+
+_ROOT_DOMAIN = b"memory-root/v1\x00"
+_ANCHOR_DOMAIN = b"memory_root_anchor/1\n"
+_CALENDAR_DOMAIN = b"memory_anchor_calendar/1\n"
+
+
+def canonical(obj: Any) -> bytes:
+    import json
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _leaf(slug: str, value: Any) -> str:
+    return hashlib.sha256(
+        _ROOT_DOMAIN + b"leaf\x00" + slug.encode("utf-8") + b"\x00" + canonical(value)
+    ).hexdigest()
+
+
+def _live_entries(entries: dict) -> dict:
+    """Validated, tombstone-free view of an entry dict."""
+    out = {}
+    for slug, value in entries.items():
+        if value is None:
+            continue
+        if not m.validate_slug(str(slug)):
+            raise ValueError(f"invalid slug: {slug!r}")
+        out[str(slug)] = value
+    return out
+
+
+def memory_root(entries: dict) -> str:
+    """The memory root of a live-entry dict (order-independent)."""
+    live = _live_entries(entries)
+    leaves = b"".join(bytes.fromhex(_leaf(s, live[s])) for s in sorted(live))
+    return hashlib.sha256(
+        _ROOT_DOMAIN + b"root\x00" + len(live).to_bytes(8, "big") + leaves
+    ).hexdigest()
+
+
+def root_manifest(entries: dict) -> dict[str, str]:
+    """Per-slug leaf hashes — the recovery checklist an anchor commits to."""
+    live = _live_entries(entries)
+    return {slug: _leaf(slug, live[slug]) for slug in sorted(live)}
+
+
+# --------------------------------------------------------------------------
+# anchor (issuance)
+# --------------------------------------------------------------------------
+
+def _anchor_header(anchor: dict) -> dict:
+    return {k: anchor[k] for k in
+            ("schema", "pubkey", "created_at", "root", "entry_count", "manifest_sha256")}
+
+
+def _anchor_digest(anchor: dict) -> bytes:
+    return hashlib.sha256(_ANCHOR_DOMAIN + canonical(_anchor_header(anchor))).digest()
+
+
+def create_anchor(entries: dict, seckey: bytes, *, created_at: Optional[int] = None) -> dict:
+    """Anchor the root of ``entries`` under the agent key in ``seckey``."""
+    manifest = root_manifest(entries)
+    sk = int.from_bytes(seckey, "big")
+    anchor = {
+        "schema": ANCHOR_SCHEMA,
+        "pubkey": m.pubkey_from_secret(sk).hex(),
+        "created_at": int(created_at if created_at is not None else time.time()),
+        "root": memory_root(entries),
+        "entry_count": len(manifest),
+        "manifest_sha256": hashlib.sha256(canonical(manifest)).hexdigest(),
+        "manifest": manifest,
+    }
+    anchor["sig"] = m.schnorr_sign(_anchor_digest(anchor), sk, secrets.token_bytes(32)).hex()
+    return anchor
+
+
+def verify_anchor(anchor: Any, *, expected_pubkey: Optional[str] = None) -> bool:
+    """True only if schema, manifest hash, count and signature all check out."""
+    try:
+        if not isinstance(anchor, dict) or anchor.get("schema") != ANCHOR_SCHEMA:
+            return False
+        manifest = anchor["manifest"]
+        if hashlib.sha256(canonical(manifest)).hexdigest() != anchor["manifest_sha256"]:
+            return False
+        if len(manifest) != anchor["entry_count"]:
+            return False
+        # the root must be exactly the fold of the manifest leaves (slug-sorted)
+        leaves = b""
+        for slug in sorted(manifest):
+            if not m.validate_slug(str(slug)):
+                return False
+            leaf = bytes.fromhex(manifest[slug])  # ValueError on non-hex -> False
+            if len(leaf) != 32:
+                return False
+            leaves += leaf
+        folded = hashlib.sha256(
+            _ROOT_DOMAIN + b"root\x00" + len(manifest).to_bytes(8, "big") + leaves
+        ).hexdigest()
+        if folded != anchor["root"]:
+            return False
+        if expected_pubkey is not None and anchor["pubkey"].lower() != expected_pubkey.lower():
+            return False
+        return m.schnorr_verify(
+            _anchor_digest(anchor), bytes.fromhex(anchor["pubkey"]), bytes.fromhex(anchor["sig"])
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+# --------------------------------------------------------------------------
+# calendar proof (OTS-shaped, minipae format — see module docstring)
+# --------------------------------------------------------------------------
+
+def _calendar_message(anchor: dict, attested_at: int) -> bytes:
+    body = {
+        "anchor_digest": _anchor_digest(anchor).hex(),
+        "root": anchor["root"],
+        "manifest_sha256": anchor["manifest_sha256"],
+        "pubkey": anchor["pubkey"],
+        "entry_count": anchor["entry_count"],
+        "attested_at": int(attested_at),
+    }
+    return hashlib.sha256(_CALENDAR_DOMAIN + canonical(body)).digest()
+
+
+def create_calendar_proof(anchor: dict, calendar_seckey: bytes, *, attested_at: Optional[int] = None) -> dict:
+    """A detached calendar attestation over an anchor's digest.
+
+    Refuses to attest a bogus anchor: an attestation over an anchor whose
+    own signature/manifest/root do not check out would prove nothing."""
+    if not verify_anchor(anchor):
+        raise ValueError("cannot attest an invalid anchor")
+    at = int(attested_at if attested_at is not None else time.time())
+    sk = int.from_bytes(calendar_seckey, "big")
+    proof = {
+        "schema": PROOF_SCHEMA,
+        "anchor_digest": _anchor_digest(anchor).hex(),
+        "anchor_root": anchor["root"],
+        "anchor_pubkey": anchor["pubkey"],
+        "calendar_pubkey": m.pubkey_from_secret(sk).hex(),
+        "attested_at": at,
+    }
+    proof["sig"] = m.schnorr_sign(
+        _calendar_message(anchor, at), sk, secrets.token_bytes(32)
+    ).hex()
+    return proof
+
+
+def verify_calendar_proof(
+    proof: Any, anchor: Any, *, expected_calendar_pubkey: Optional[str] = None
+) -> bool:
+    """True if the proof binds this anchor (root + signer), names the pinned
+    calendar when one is given, and its signature verifies."""
+    try:
+        if not isinstance(proof, dict) or proof.get("schema") != PROOF_SCHEMA:
+            return False
+        if proof["anchor_root"] != anchor["root"] or proof["anchor_pubkey"] != anchor["pubkey"]:
+            return False
+        if proof.get("anchor_digest") != _anchor_digest(anchor).hex():
+            return False
+        if expected_calendar_pubkey is not None and \
+                proof["calendar_pubkey"].lower() != expected_calendar_pubkey.lower():
+            return False
+        return m.schnorr_verify(
+            _calendar_message(anchor, int(proof["attested_at"])),
+            bytes.fromhex(proof["calendar_pubkey"]),
+            bytes.fromhex(proof["sig"]),
+        )
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+
+
+# --------------------------------------------------------------------------
+# recovery (the point of the exercise)
+# --------------------------------------------------------------------------
+
+def entries_from_events(
+    events: list[dict], kc: bytes, *, expected_pubkey: Optional[str] = None
+) -> dict:
+    """Live {slug: value} from raw events via minipae's own read path.
+
+    Signature-valid heads only (select_heads), tombstones omitted,
+    undecryptable heads skipped. When ``expected_pubkey`` is given, heads
+    signed by anyone else are skipped BEFORE decoding (a foreign head is
+    encrypted to a different conversation key, so it could not decode
+    anyway — skipping by signer is the honest, inspectable rule)."""
+    entries: dict = {}
+    for ev in m.select_heads(events, kc).values():
+        if expected_pubkey is not None and ev.get("pubkey", "").lower() != expected_pubkey.lower():
+            continue
+        try:
+            body = m.decode_body(ev, kc)
+        except Exception:
+            continue
+        slug, value = body.get("slug"), body.get("value")
+        if slug and value is not None:
+            entries[str(slug)] = value
+    return entries
+
+
+def recover(
+    recovered_entries: dict,
+    anchor: dict,
+    proof: Optional[dict] = None,
+    *,
+    expected_agent_pubkey: Optional[str] = None,
+    expected_calendar_pubkey: Optional[str] = None,
+) -> dict:
+    """Prove recovered memory against an anchor (and optional calendar proof).
+
+    Returns a report; ``ok`` is True only when the anchor verifies, the
+    calendar proof (if given) verifies, the recomputed root equals the
+    anchored root, and nothing is missing, mismatched, or extra.
+    """
+    live = _live_entries(recovered_entries)
+    manifest = anchor.get("manifest", {}) if isinstance(anchor, dict) else {}
+    recovered, missing, mismatched = [], [], []
+    for slug, leaf in manifest.items():
+        if slug not in live:
+            missing.append(slug)
+        elif _leaf(slug, live[slug]) == leaf:
+            recovered.append(slug)
+        else:
+            mismatched.append(slug)
+    extra = sorted(s for s in live if s not in manifest)
+    anchor_valid = verify_anchor(anchor, expected_pubkey=expected_agent_pubkey)
+    calendar_valid = None
+    if proof is not None:
+        calendar_valid = verify_calendar_proof(
+            proof, anchor, expected_calendar_pubkey=expected_calendar_pubkey
+        )
+    root = memory_root(live)
+    ok = (
+        anchor_valid
+        and calendar_valid is not False
+        and root == anchor.get("root")
+        and not missing and not mismatched and not extra
+    )
+    return {
+        "ok": bool(ok),
+        "root": root,
+        "anchored_root": anchor.get("root") if isinstance(anchor, dict) else None,
+        "anchor_valid": bool(anchor_valid),
+        "calendar_valid": calendar_valid,
+        "recovered": sorted(recovered),
+        "missing": sorted(missing),
+        "mismatched": sorted(mismatched),
+        "extra": extra,
+    }
+
+
+def recover_from_events(
+    events: list[dict],
+    kc: bytes,
+    anchor: dict,
+    proof: Optional[dict] = None,
+    **kw: Any,
+) -> dict:
+    """Recovery from raw relay events: signature-valid heads only (via
+    select_heads), decoded with ``kc``, heads signed by anyone other than
+    the anchored agent reported as ``foreign`` and failing the proof."""
+    heads = m.select_heads(events, kc)
+    entries: dict = {}
+    foreign: list[str] = []
+    agent_pub = (anchor.get("pubkey") or "").lower() if isinstance(anchor, dict) else ""
+    for ev in heads.values():
+        # signer check BEFORE decode: a foreign head cannot decrypt under
+        # the agent's conversation key, so its slug is unknowable — report
+        # the event id, and fail the proof (see below).
+        if ev.get("pubkey", "").lower() != agent_pub:
+            foreign.append(str(ev.get("id", "")))
+            continue
+        try:
+            body = m.decode_body(ev, kc)
+        except Exception:
+            continue
+        slug, value = body.get("slug"), body.get("value")
+        if not slug or value is None:
+            continue
+        entries[str(slug)] = value
+    report = recover(entries, anchor, proof, **kw)
+    report["foreign"] = sorted(set(foreign))
+    if foreign:
+        report["ok"] = False
+    return report

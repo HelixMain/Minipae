@@ -27,4 +27,5 @@ py-modules = [
     "omokoda_adapter",
     "decisions",
     "shared_namespace",
+    "memory_anchor",
 ]

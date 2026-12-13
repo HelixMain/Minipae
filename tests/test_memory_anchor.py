@@ -1,0 +1,286 @@
+"""Round 4 (SID spec §26-28, locked order 12), minipae side: memory-root
+anchoring and RECOVERY proof — not just issuance.
+
+What is proven here, offline, with throwaway keys only:
+
+1. issuance: entries -> memory root -> agent-signed anchor -> calendar
+   (OpenTimestamps-shaped) attestation; tampering any signed field, the
+   manifest, the root, or the attestation breaks verification;
+2. recovery from a plain recovered-entry dict: an exact reconstruction
+   (any order, tombstones absent) proves ok; a missing, mismatched or
+   extra entry each fail the proof and are NAMED in the report — a
+   partial recovery is a failing report, never a silent success;
+3. recovery from raw relay events through minipae's own read path
+   (select_heads signature check -> decode_body): newest head per slug
+   wins, tombstone heads read as absent, heads signed by anyone other
+   than the anchored agent fail the proof as ``foreign``;
+4. pins: a wrong expected agent pubkey or calendar pubkey fails, even
+   when the signatures themselves are internally consistent.
+
+Open by design (routed through Bino, not guessed here): speaking the
+real OpenTimestamps wire protocol to a public calendar, and whatever
+SID-side interface consumes/produces these anchors. The calendar proof
+in memory_anchor.py is minipae's own format carrying the same claim an
+OTS stamp makes (this anchor digest existed by this time, per this
+calendar) WITHOUT claiming OTS wire interop.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import secrets
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import minipae as m  # noqa: E402
+import memory_anchor as ma  # noqa: E402
+
+
+def _key() -> bytes:
+    while True:
+        k = secrets.token_bytes(32)
+        if 0 < int.from_bytes(k, "big") < m.N:
+            return k
+
+
+ENTRIES = {
+    "mem/oneagent/profile/display-name": "Ada",
+    "mem/oneagent/callers/ada/preferences": "prefers morning calls",
+    "mem/oneagent/promises/call-1/status": {"state": "callback booked", "at": 1762600000},
+}
+
+
+class _AnchorCase(unittest.TestCase):
+    def setUp(self):
+        self.sk = _key()
+        self.pk = m.pubkey_from_secret(int.from_bytes(self.sk, "big"))
+        self.cal_sk = _key()
+        self.cal_pk = m.pubkey_from_secret(int.from_bytes(self.cal_sk, "big")).hex()
+        self.anchor = ma.create_anchor(ENTRIES, self.sk, created_at=1762600100)
+        self.proof = ma.create_calendar_proof(
+            self.anchor, self.cal_sk, attested_at=1762600200
+        )
+
+
+class TestIssuance(_AnchorCase):
+    def test_root_is_order_independent_and_tombstone_free(self):
+        shuffled = dict(reversed(list(ENTRIES.items())))
+        shuffled["mem/oneagent/old/deleted"] = None  # tombstone: absent memory
+        self.assertEqual(ma.memory_root(shuffled), self.anchor["root"])
+        self.assertEqual(ma.root_manifest(shuffled), self.anchor["manifest"])
+        self.assertEqual(self.anchor["entry_count"], len(ENTRIES))
+
+    def test_anchor_verifies_and_pins(self):
+        self.assertTrue(ma.verify_anchor(self.anchor))
+        self.assertTrue(
+            ma.verify_anchor(self.anchor, expected_pubkey=self.pk.hex())
+        )
+        self.assertFalse(
+            ma.verify_anchor(self.anchor, expected_pubkey="00" * 32)
+        )
+
+    def test_every_anchor_tamper_fails(self):
+        slug = next(iter(self.anchor["manifest"]))
+        for mutate in (
+            lambda a: a.__setitem__("root", "00" * 32),
+            lambda a: a["manifest"].__setitem__(slug, "00" * 32),
+            lambda a: a["manifest"].__setitem__("mem/oneagent/extra/x", "11" * 32),
+            lambda a: a.__setitem__("entry_count", self.anchor["entry_count"] + 1),
+            lambda a: a.__setitem__("created_at", self.anchor["created_at"] + 1),
+            lambda a: a.__setitem__("sig", "00" * 64),
+            lambda a: a.__setitem__("pubkey", self.cal_pk),
+            lambda a: a.__setitem__("manifest_sha256", "00" * 32),
+            lambda a: a.__setitem__("schema", "nope"),
+        ):
+            bad = copy.deepcopy(self.anchor)
+            mutate(bad)
+            self.assertFalse(ma.verify_anchor(bad))
+        self.assertFalse(ma.verify_anchor(None))
+        self.assertFalse(ma.verify_anchor({"schema": ma.ANCHOR_SCHEMA}))
+
+    def test_calendar_proof_binds_anchor_and_time(self):
+        self.assertTrue(ma.verify_calendar_proof(self.proof, self.anchor))
+        self.assertTrue(
+            ma.verify_calendar_proof(
+                self.proof, self.anchor, expected_calendar_pubkey=self.cal_pk
+            )
+        )
+        # wrong calendar pin fails even though the signature is self-consistent
+        self.assertFalse(
+            ma.verify_calendar_proof(
+                self.proof, self.anchor, expected_calendar_pubkey="00" * 32
+            )
+        )
+        for mutate in (
+            lambda p: p.__setitem__("attested_at", self.proof["attested_at"] - 1),
+            lambda p: p.__setitem__("anchor_root", "00" * 32),
+            lambda p: p.__setitem__("anchor_digest", "00" * 32),
+            lambda p: p.__setitem__("sig", "00" * 64),
+            lambda p: p.__setitem__("calendar_pubkey", self.pk.hex()),
+        ):
+            bad = copy.deepcopy(self.proof)
+            mutate(bad)
+            self.assertFalse(ma.verify_calendar_proof(bad, self.anchor))
+        # a proof minted for one anchor does not attest another memory
+        other = ma.create_anchor(
+            {"mem/oneagent/profile/display-name": "Grace"}, self.sk,
+            created_at=1762600100,
+        )
+        self.assertFalse(ma.verify_calendar_proof(self.proof, other))
+
+    def test_no_attestation_for_a_bogus_anchor(self):
+        bad = copy.deepcopy(self.anchor)
+        bad["root"] = "00" * 32
+        with self.assertRaises(ValueError):
+            ma.create_calendar_proof(bad, self.cal_sk)
+
+    def test_invalid_slug_refused_at_issuance(self):
+        with self.assertRaises(ValueError):
+            ma.create_anchor({"mem/UPPER/bad": "x"}, self.sk)
+
+
+class TestRecoveryFromDict(_AnchorCase):
+    def test_exact_reconstruction_proves_ok_through_json(self):
+        # anchor + proof survive a JSON round-trip (exported bundle shape),
+        # recovered entries arrive in a different order with a tombstone
+        anchor = json.loads(json.dumps(self.anchor))
+        proof = json.loads(json.dumps(self.proof))
+        recovered = dict(reversed(list(ENTRIES.items())))
+        recovered["mem/oneagent/old/deleted"] = None
+        rep = ma.recover(
+            recovered, anchor, proof,
+            expected_agent_pubkey=self.pk.hex(),
+            expected_calendar_pubkey=self.cal_pk,
+        )
+        self.assertTrue(rep["ok"], rep)
+        self.assertTrue(rep["anchor_valid"])
+        self.assertTrue(rep["calendar_valid"])
+        self.assertEqual(rep["root"], rep["anchored_root"])
+        self.assertEqual(rep["recovered"], sorted(ENTRIES))
+        self.assertEqual(rep["missing"], [])
+        self.assertEqual(rep["mismatched"], [])
+        self.assertEqual(rep["extra"], [])
+
+    def test_missing_entry_fails_and_is_named(self):
+        recovered = dict(ENTRIES)
+        gone = recovered.pop("mem/oneagent/callers/ada/preferences")
+        self.assertTrue(gone)
+        rep = ma.recover(recovered, self.anchor, self.proof)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["missing"], ["mem/oneagent/callers/ada/preferences"])
+
+    def test_mismatched_value_fails_and_is_named(self):
+        recovered = dict(ENTRIES)
+        recovered["mem/oneagent/profile/display-name"] = "Mallory"
+        rep = ma.recover(recovered, self.anchor, self.proof)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["mismatched"], ["mem/oneagent/profile/display-name"])
+        self.assertNotEqual(rep["root"], rep["anchored_root"])
+
+    def test_extra_entry_fails_and_is_named(self):
+        recovered = dict(ENTRIES)
+        recovered["mem/oneagent/unexpected/x"] = "smuggled"
+        rep = ma.recover(recovered, self.anchor, self.proof)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["extra"], ["mem/oneagent/unexpected/x"])
+
+    def test_bad_pins_and_bad_calendar_fail_even_on_exact_entries(self):
+        rep = ma.recover(
+            ENTRIES, self.anchor, self.proof, expected_agent_pubkey="00" * 32
+        )
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["anchor_valid"])
+        bad_proof = copy.deepcopy(self.proof)
+        bad_proof["attested_at"] += 1
+        rep = ma.recover(ENTRIES, self.anchor, bad_proof)
+        self.assertFalse(rep["ok"])
+        self.assertFalse(rep["calendar_valid"])
+
+    def test_empty_memory_anchors_and_recovers(self):
+        anchor = ma.create_anchor({}, self.sk, created_at=1762600100)
+        self.assertEqual(anchor["entry_count"], 0)
+        rep = ma.recover({}, anchor)
+        self.assertTrue(rep["ok"], rep)
+        rep = ma.recover({"mem/oneagent/x/y": "not in the empty anchor"}, anchor)
+        self.assertFalse(rep["ok"])
+
+
+class TestRecoveryFromEvents(_AnchorCase):
+    def setUp(self):
+        super().setUp()
+        self.owner_sk = _key()
+        self.owner_pk = m.pubkey_from_secret(int.from_bytes(self.owner_sk, "big"))
+        self.kc = m.conversation_key(self.sk, self.owner_pk)
+
+    def _event(self, slug, value, *, sk=None, created_at=None):
+        ev = m.build_event(
+            slug, {"slug": slug, "value": value}, sk or self.sk, self.owner_pk
+        )
+        if created_at is not None:  # re-sign at a chosen time (head ordering)
+            ev["created_at"] = created_at
+            ev["id"] = m.event_id(ev)
+            ev["sig"] = m.schnorr_sign(
+                bytes.fromhex(ev["id"]),
+                int.from_bytes(sk or self.sk, "big"),
+                secrets.token_bytes(32),
+            ).hex()
+        return ev
+
+    def test_events_reconstruct_and_prove_recovery(self):
+        # a stale head for one slug (older value) must lose to the newest
+        name_slug = "mem/oneagent/profile/display-name"
+        events = [
+            self._event(name_slug, "Old Name", created_at=1762600000),
+            self._event(name_slug, "Ada", created_at=1762600300),
+            self._event("mem/oneagent/callers/ada/preferences",
+                        "prefers morning calls"),
+            self._event("mem/oneagent/promises/call-1/status",
+                        {"state": "callback booked", "at": 1762600000}),
+            # a tombstone head for a slug that is not in the anchor
+            self._event("mem/oneagent/old/deleted", None),
+        ]
+        rep = ma.recover_from_events(
+            events, self.kc, self.anchor, self.proof,
+            expected_agent_pubkey=self.pk.hex(),
+            expected_calendar_pubkey=self.cal_pk,
+        )
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["foreign"], [])
+        self.assertEqual(
+            ma.entries_from_events(events, self.kc, expected_pubkey=self.pk.hex()),
+            ENTRIES,
+        )
+
+    def test_missing_event_fails_and_is_named(self):
+        events = [self._event(s, v) for s, v in ENTRIES.items()
+                  if not s.endswith("display-name")]
+        rep = ma.recover_from_events(events, self.kc, self.anchor, self.proof)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["missing"], ["mem/oneagent/profile/display-name"])
+
+    def test_tampered_event_value_fails_as_mismatched(self):
+        events = [
+            self._event(s, "Mallory" if s.endswith("display-name") else v)
+            for s, v in ENTRIES.items()
+        ]
+        rep = ma.recover_from_events(events, self.kc, self.anchor, self.proof)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["mismatched"], ["mem/oneagent/profile/display-name"])
+
+    def test_foreign_signer_head_fails_the_proof(self):
+        events = [self._event(s, v) for s, v in ENTRIES.items()]
+        foreign = self._event(
+            "mem/oneagent/callers/ada/preferences", "prefers morning calls",
+            sk=_key(),
+        )
+        rep = ma.recover_from_events(
+            events + [foreign], self.kc, self.anchor, self.proof
+        )
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["foreign"], [foreign["id"]])
+
+
+if __name__ == "__main__":
+    unittest.main()
