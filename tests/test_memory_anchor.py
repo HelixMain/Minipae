@@ -497,6 +497,87 @@ class TestExternalRoot(_AnchorCase):
         self.assertFalse(rep["ok"])
         self.assertEqual(rep["foreign"], [foreign["id"]])
 
+    def test_sid_aligned_index_entry_for_entry(self):
+        # SID adjudication (probe-proven): same d_tag formula/domain,
+        # different key by construction; content_hash over the inner
+        # sealed value, never the NIP-44 envelope.
+        import hashlib as _hl, hmac as _hm
+        ns_key = _key()  # stand-in for SID namespace_key (HMAC-derived SID-side)
+        self.assertNotEqual(ns_key, self.kc)
+        idx = ma.external_index_from_events(
+            self.events, self.kc, expected_pubkey=self.pk.hex(),
+            dtag_key=ns_key)
+        expected = {
+            s: {"d_tag": _hm.new(ns_key, b"agent-memory/v1/d-tag\x00" + s.encode(), _hl.sha256).hexdigest(),
+                "content_hash": _hl.sha256(str(v).encode()).hexdigest()}
+            for s, v in ENTRIES.items()}
+        self.assertEqual(idx, expected)
+        # content_hash is the inner value's hash, NOT sha256(ev["content"])
+        ev0 = next(e for e in self.events
+                   if m.decode_body(e, self.kc)["slug"] == "mem/oneagent/profile/display-name")
+        slug = "mem/oneagent/profile/display-name"
+        self.assertEqual(idx[slug]["content_hash"],
+                         _hl.sha256(str(ENTRIES[slug]).encode()).hexdigest())
+        self.assertNotEqual(idx[slug]["content_hash"],
+                            _hl.sha256(ev0["content"].encode()).hexdigest())
+        # d_tag under the DECODE key differs (the old one-key behaviour),
+        # content_hash is key-independent
+        idx_kc = ma.external_index_from_events(
+            self.events, self.kc, expected_pubkey=self.pk.hex())
+        for s in ENTRIES:
+            self.assertEqual(idx_kc[s]["d_tag"], m.d_tag(s, self.kc))
+            self.assertNotEqual(idx_kc[s]["d_tag"], idx[s]["d_tag"])
+            self.assertEqual(idx_kc[s]["content_hash"], idx[s]["content_hash"])
+        # a second, wrong dtag_key changes d_tags only
+        idx_wrong = ma.external_index_from_events(
+            self.events, self.kc, expected_pubkey=self.pk.hex(),
+            dtag_key=_key())
+        for s in ENTRIES:
+            self.assertNotEqual(idx_wrong[s]["d_tag"], idx[s]["d_tag"])
+            self.assertEqual(idx_wrong[s]["content_hash"], idx[s]["content_hash"])
+        # fail closed on a malformed dtag_key
+        for bad_key in (b"", "not-bytes", 1234):
+            with self.assertRaises(ValueError, msg=repr(bad_key)):
+                ma.external_index_from_events(self.events, self.kc, dtag_key=bad_key)
+
+    def test_recover_from_events_with_sid_dtag_key(self):
+        # a SID-shaped anchor (namespace_key d_tags, inner-value hashes)
+        # recovers from raw events only when decode and d_tag keys split
+        import hashlib as _hl
+        ns_key = _key()
+        sid_index = ma.external_index_from_events(
+            self.events, self.kc, expected_pubkey=self.pk.hex(),
+            dtag_key=ns_key)
+        payload = {"namespace_root": _hl.sha256(b"sid-root-seed").hexdigest(),
+                   "ns_id": self.ns_id, "count": len(sid_index),
+                   "entries": sid_index}
+        anchor = ma.create_external_anchor(payload, self.sk, created_at=1762600100)
+        self.assertTrue(ma.verify_anchor(anchor))
+        rep = ma.recover_from_events(self.events, self.kc, anchor, dtag_key=ns_key)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["recovered"], sorted(ENTRIES))
+        # without the split, every slug mismatches on d_tag (named, fail-closed)
+        rep = ma.recover_from_events(self.events, self.kc, anchor)
+        self.assertFalse(rep["ok"], rep)
+        self.assertEqual(rep["mismatched"], sorted(ENTRIES))
+        # wrong dtag_key likewise; bad key refuses outright
+        rep = ma.recover_from_events(self.events, self.kc, anchor, dtag_key=_key())
+        self.assertFalse(rep["ok"], rep)
+        self.assertEqual(rep["mismatched"], sorted(ENTRIES))
+        with self.assertRaises(ValueError):
+            ma.recover_from_events(self.events, self.kc, anchor, dtag_key=b"")
+        # and tampering the inner value still mismatches by slug
+        tampered = list(self.events)
+        for i, ev in enumerate(tampered):
+            body = m.decode_body(ev, self.kc)
+            if body.get("slug", "").endswith("display-name"):
+                tampered[i] = m.build_event(
+                    body["slug"], {"slug": body["slug"], "value": "Mallory"},
+                    self.sk, self.owner_pk)
+        rep = ma.recover_from_events(tampered, self.kc, anchor, dtag_key=ns_key)
+        self.assertFalse(rep["ok"], rep)
+        self.assertEqual(rep["mismatched"], ["mem/oneagent/profile/display-name"])
+
     def test_empty_external_index_anchors_and_recovers(self):
         # SID empty-namespace semantics: root = sha256("sidmem/empty-root")
         import hashlib as _hl

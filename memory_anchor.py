@@ -55,9 +55,18 @@ manifest. SID's published export shape (sid-memory-adapters 1a673f6) is exactly
 only; content_hash = sha256(sealed stored blob) as recorded on the
 put path (never plaintext), and an empty namespace exports
 namespace_root = sha256("sidmem/empty-root"), entries {}, count 0.
-On the events path an index entry is derived as
-d_tag = minipae d_tag(slug, kc), content_hash = sha256(event content
-utf-8) — the same sealed-blob hash SID records.
+On the events path an index entry is derived as (SID adjudication,
+probe-proven via Bino): d_tag uses the same HMAC formula/domain on
+both sides but a DIFFERENT key by construction — SID derives
+namespace_key = HMAC(root_secret, "sidmem-kdf/v1|nskey|owner|agent|ns_id"),
+while minipae events decode with conversation_key(seckey, owner)
+(ECDH, NIP-44). So external_index_from_events / recover_from_events
+take a separate ``dtag_key`` (defaulting to the decode key ``kc``)
+for d_tag; minipae never derives SID's namespace_key itself — the
+caller (SID side) supplies it. And content_hash = sha256(str(decoded
+body["value"]) utf-8) — SID hashes its AES-256-GCM sealed blob, which
+is the stored VALUE inside the engram, never the NIP-44 event
+envelope (random nonce + JSON + provenance) in ev["content"].
 
 HARD RULE: a minipae calendar proof must never be copied into a SID
 certificate ``time.ots_proof`` / ``anchored=true`` claim. Real
@@ -227,19 +236,44 @@ def normalize_external_index(
 
 
 def sealed_content_hash(content: str) -> str:
-    """content_hash: sha256 of the sealed stored blob (SID semantics)."""
+    """content_hash: sha256 of the sealed stored blob (SID semantics).
+
+    The input is the sealed VALUE (the decoded engram body["value"],
+    SID's AES-256-GCM seal() output as stored) — NOT the NIP-44 event
+    envelope in ev["content"], whose random nonce makes its hash
+    differ from SID's on every build."""
     return hashlib.sha256(str(content).encode("utf-8")).hexdigest()
 
 
+def _dtag_key(kc: bytes, dtag_key: Optional[bytes]) -> bytes:
+    """Key for d_tag derivation: the supplied dtag_key, else kc.
+
+    SID's namespace_key differs from minipae's NIP-44 conversation key
+    by construction (see module docstring), so production SID-aligned
+    callers pass it explicitly. Fail closed on a non-bytes/empty key
+    rather than silently deriving d_tags under a wrong key."""
+    if dtag_key is None:
+        return kc
+    if not isinstance(dtag_key, (bytes, bytearray)) or len(dtag_key) == 0:
+        raise ValueError("dtag_key must be non-empty bytes")
+    return bytes(dtag_key)
+
+
 def external_index_from_events(
-    events: list[dict], kc: bytes, *, expected_pubkey: Optional[str] = None
+    events: list[dict], kc: bytes, *,
+    expected_pubkey: Optional[str] = None,
+    dtag_key: Optional[bytes] = None,
 ) -> dict[str, dict[str, str]]:
     """Index entries {slug: {d_tag, content_hash}} from raw events.
 
     Signature-valid heads only (select_heads), tombstones omitted,
     undecryptable heads skipped; with ``expected_pubkey``, heads signed
-    by anyone else are skipped before decoding. d_tag is minipae's
-    d_tag(slug, kc); content_hash is sha256 of the sealed content."""
+    by anyone else are skipped before decoding. Decoding uses ``kc``
+    (minipae conversation_key); d_tag uses ``dtag_key`` when given —
+    SID's namespace_key in production — and ``kc`` by default.
+    content_hash is sha256(str(decoded body["value"])) — SID's sealed
+    stored value, never the ev["content"] NIP-44 envelope."""
+    dk = _dtag_key(kc, dtag_key)
     out: dict[str, dict[str, str]] = {}
     for ev in m.select_heads(events, kc).values():
         if expected_pubkey is not None and ev.get("pubkey", "").lower() != expected_pubkey.lower():
@@ -251,8 +285,8 @@ def external_index_from_events(
         slug, value = body.get("slug"), body.get("value")
         if slug and value is not None:
             out[str(slug)] = {
-                "content_hash": sealed_content_hash(ev.get("content", "")),
-                "d_tag": m.d_tag(str(slug), kc),
+                "content_hash": sealed_content_hash(value),
+                "d_tag": m.d_tag(str(slug), dk),
             }
     return {slug: out[slug] for slug in sorted(out)}
 
@@ -740,11 +774,18 @@ def recover_from_events(
     kc: bytes,
     anchor: dict,
     proof: Optional[dict] = None,
+    dtag_key: Optional[bytes] = None,
     **kw: Any,
 ) -> dict:
     """Recovery from raw relay events: signature-valid heads only (via
     select_heads), decoded with ``kc``, heads signed by anyone other than
-    the anchored agent reported as ``foreign`` and failing the proof."""
+    the anchored agent reported as ``foreign`` and failing the proof.
+
+    Against an external (SID) anchor the recovered index is SID-shaped:
+    content_hash over the decoded inner value, and d_tag under
+    ``dtag_key`` (SID's namespace_key) when supplied, else ``kc`` —
+    pass it explicitly or every slug mismatches on d_tag."""
+    dk = _dtag_key(kc, dtag_key)
     heads = m.select_heads(events, kc)
     entries: dict = {}
     index: dict[str, dict[str, str]] = {}
@@ -768,8 +809,8 @@ def recover_from_events(
         entries[str(slug)] = value
         if external:
             index[str(slug)] = {
-                "content_hash": sealed_content_hash(ev.get("content", "")),
-                "d_tag": m.d_tag(str(slug), kc),
+                "content_hash": sealed_content_hash(value),
+                "d_tag": m.d_tag(str(slug), dk),
             }
     if external:
         report = recover_external_index(index, anchor, proof, **kw)
