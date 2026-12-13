@@ -26,4 +26,5 @@ py-modules = [
     "merged_view",
     "omokoda_adapter",
     "decisions",
+    "shared_namespace",
 ]

@@ -38,7 +38,34 @@ per the locked plan).
 | `mem/triune/*`  | Triune-Memory orchestrator phase state     | planned  |
 | `mem/phone/*`   | agent-phone identity binding, voicemail    | planned  |
 | `mem/card/*`    | Per-card agent memory (agent-voice CardMemory; `mem/card/<card-id>/<key>`) | active |
+| `mem/oneagent/*`| Shared one-agent namespace: helix-agent (messaging) + agent-voice (phone/video), same keypair/owner (`shared_namespace.py`) | active |
 | `mem/decision/*` | Trading decisions + input/outcome refs (`decisions.py`, `decision_record/1`; flag MINIPAE_DECISIONS_ENABLED) | active (flag off) |
+
+## Shared one-agent namespace (`mem/oneagent/*`)
+
+One agent, several surfaces (messaging, phone, video): the surfaces are
+clients of the same agent identity, so facts that must be identical
+everywhere live in one shared namespace both surfaces read and write,
+while surface-private state stays in the producing surface's own
+namespace above (e.g. `mem/card/*` for agent-voice).
+
+- **Config (identical on both surfaces):** the same `NIPAE_NSEC`,
+  `NIPAE_OWNER` (omit = self-owned) and relay list (`NIPAE_RELAY` /
+  `NIPAE_RELAYS`). Same agent keypair + owner = same conversation key =
+  same memory; a second keypair for "the same" agent is a second agent
+  on the wire (see "no" rows below).
+- **API (both surfaces, from `shared_namespace.py`):**
+  `ScopedClient(NipaeClient())` with relative keys —
+  `set_key("callers/ada/preferences", ...)` / `get_key(...)` /
+  `list()` — or, for raw-event paths, `build_shared_event(...)` /
+  `read_key(events, kc, ...)` / `read_events(events, kc)`. Slugs are
+  built only via `shared_slug(...)` / `build_slug("oneagent", ...)`.
+- **Isolation:** the scoped client denies (``NamespaceDenied``) every
+  slug outside `mem/oneagent/*` before touching the store, its
+  `list()` surfaces only its own prefix, and wire reads drop other
+  namespaces and undecryptable events. Proven by
+  `tests/test_shared_namespace.py` (cross-client store + wire
+  read-back, cross-namespace denial, different-identity refusal).
 
 ## Which implementation to use
 
