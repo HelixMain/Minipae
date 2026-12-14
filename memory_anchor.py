@@ -28,9 +28,11 @@ verification. The calendar proof is the OpenTimestamps-shaped step in
 minipae's own format: a detached attestation, signed by a calendar key,
 over the anchor digest and an attested time. It carries the same
 information as an OTS calendar stamp (this root digest existed by this
-time, per this calendar) without claiming OTS wire interop: speaking the
-real OpenTimestamps protocol to a public calendar is the SID-side
-interface, pending Bino's routing.
+time, per this calendar) without claiming OTS wire interop: real
+OpenTimestamps calendar interop lives in ``ots_calendar.py`` (an
+env-gated live wire probe over the anchor digest), kept deliberately
+separate so this module's proof format never masquerades as an OTS
+stamp.
 
 Recovery inputs may be a plain recovered-entry dict (an exported bundle,
 a fresh ScopedClient.list(), …) or raw relay events: the events path runs
@@ -69,9 +71,9 @@ is the stored VALUE inside the engram, never the NIP-44 event
 envelope (random nonce + JSON + provenance) in ev["content"].
 
 HARD RULE: a minipae calendar proof must never be copied into a SID
-certificate ``time.ots_proof`` / ``anchored=true`` claim. Real
-OpenTimestamps wire anchoring is a Phase 6 anchor-tool decision and is
-out of scope here; the calendar proof only ever attests minipae's own
+certificate ``time.ots_proof`` / ``anchored=true`` claim, and an
+``ots_calendar`` calendar response (a pending attestation) is not an
+"anchored in Bitcoin" claim either; both only ever attest minipae's own
 anchor digest, in minipae's own format.
 """
 from __future__ import annotations
