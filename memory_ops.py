@@ -280,7 +280,12 @@ class EngramRepo:
 
     # ---- deletion ---------------------------------------------------------
     def delete(self, slug: str, *, reason: str = "manual", created_at: Optional[int] = None) -> dict:
-        """Tombstone a slug and request NIP-09 deletion of all its events."""
+        """Tombstone a slug and request NIP-09 deletion of all its events.
+
+        With a relay-backed store (``relay_log.RelayEventLog``) the report
+        also carries a per-relay ``relay_deletion`` check, so a relay that
+        keeps serving the old event is named rather than assumed away.
+        """
         if not m.validate_slug(slug):
             raise ValueError(f"invalid slug: {slug!r}")
         dtag = m.d_tag(slug, self._kc)
@@ -309,13 +314,18 @@ class EngramRepo:
             seckey=self._sk,
         )
         self.store.put(request)
-        return {
+        report = {
             "slug": slug,
             "tombstone_id": tombstone["id"],
             "deletion_event_id": request["id"],
             "referenced_event_ids": history,
             "referenced_count": len(history),
         }
+        relay_check = getattr(self.store, "verify_deletion", None)
+        if callable(relay_check):
+            report["relay_deletion"] = relay_check(
+                kc=self._kc, d_tag=dtag, tombstone_id=tombstone["id"], slug=slug)
+        return report
 
     def verify_deleted(self, slug: str) -> dict:
         """Prove the slug is gone from every minipae read path.
@@ -344,10 +354,22 @@ class EngramRepo:
             1 for ev in self._engram_events()
             if any(t[0] == "d" and t[1] == dtag for t in ev.get("tags", []))
         )
-        return {
+        local_deleted = bool(tombstoned and slug not in self.index())
+        tombstone_ids = []
+        for ev in self._engram_events():
+            if not any(t[0] == "d" and t[1] == dtag for t in ev.get("tags", [])):
+                continue
+            try:
+                if m.decode_body(ev, self._kc).get("value") is None:
+                    tombstone_ids.append((ev.get("created_at", 0), ev["id"]))
+            except Exception:
+                continue
+        tombstone_id = max(tombstone_ids)[1] if tombstone_ids else None
+        report = {
             "slug": slug,
-            "deleted": bool(tombstoned and slug not in self.index()),
-            "tombstone_id": head["id"] if head is not None else None,
+            "deleted": local_deleted,
+            "local_read_path_deleted": local_deleted,
+            "tombstone_id": tombstone_id,
             "in_index": slug in self.index(),
             "readable_value": self.get(slug),
             "nip09_request_ids": [ev["id"] for ev in deletion_events],
@@ -355,6 +377,24 @@ class EngramRepo:
             "caveat": ("deletion is proven for the minipae read path; relays that "
                        "ignore NIP-09 may still store historical ciphertext"),
         }
+        relay_check = getattr(self.store, "verify_deletion", None)
+        if callable(relay_check):
+            relay_report = relay_check(kc=self._kc, d_tag=dtag,
+                                       tombstone_id=tombstone_id or "", slug=slug)
+            report["relay_deletion"] = relay_report
+            report["deleted"] = bool(local_deleted
+                                     and not relay_report.get("relay_unverified"))
+            if relay_report.get("relay_ignored_deletion"):
+                report["caveat"] = (
+                    "a relay still serves a live head for this slug: the value is "
+                    "not gone everywhere, and the ignoring relays are named in "
+                    "relay_deletion.ignored")
+            elif relay_report.get("relay_unverified"):
+                report["caveat"] = (
+                    "some relays could not be checked (see "
+                    "relay_deletion.unreachable), so deletion cannot be claimed "
+                    "for them")
+        return report
 
     # ---- retention --------------------------------------------------------
     def policy_for(self, namespace: str) -> RetentionPolicy:

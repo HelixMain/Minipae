@@ -20,6 +20,15 @@ green probe is: "this calendar accepted the digest and returned a
 well-formed, digest-rooted OTS proof that round-trips". It is not an
 "anchored in Bitcoin" claim.
 
+Confirmation is a separate, verified step (below): a pending attestation is
+polled at its calendar's ``/timestamp/<commitment>`` endpoint until it
+upgrades to a Bitcoin block-header attestation, and then the proof's final
+message is checked against the *real* block: the header must hash to the
+block hash, its merkle field must equal the merkle root recomputed from the
+block's txids, and the proof message must equal that root. Only then may a
+caller call it confirmed; a pending proof is never confirmed, and the
+calendar's own word is never taken for it.
+
 HARD RULE (unchanged): a proof produced here must never be copied into a
 SID certificate ``time.ots_proof`` / ``anchored=true`` claim. SID
 certification is SID's call; this module only ever attests minipae's own
@@ -33,11 +42,14 @@ run always.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+BLOCK_API = "https://blockstream.info/api"
 CALENDARS = (
     "https://a.pool.opentimestamps.org/digest",
     "https://b.pool.opentimestamps.org/digest",
@@ -47,6 +59,7 @@ CALENDARS = (
 
 LIVE_ENV = "NIPAE_OTS_LIVE"
 
+MAX_BLOCK_TXIDS = 200_000
 MAX_MSG_LENGTH = 4096
 MAX_RESULT_LENGTH = 4096
 MAX_PAYLOAD_SIZE = 8192
@@ -321,6 +334,208 @@ def all_attestations(node: dict) -> list[dict]:
 
 
 # --------------------------------------------------------------------------
+# Bitcoin confirmation: header + merkle path verification
+# --------------------------------------------------------------------------
+
+def sha256d(data: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def merkle_root(txids_display: list[str]) -> bytes:
+    """Bitcoin merkle root (internal byte order) from display-order txids."""
+    if not txids_display:
+        raise CalendarError("a block needs at least one txid")
+    if len(txids_display) > MAX_BLOCK_TXIDS:
+        raise CalendarError("block has an implausible number of txids")
+    level = [bytes.fromhex(t)[::-1] for t in txids_display]
+    while len(level) > 1:
+        if len(level) % 2:
+            level.append(level[-1])
+        level = [sha256d(level[i] + level[i + 1]) for i in range(0, len(level), 2)]
+    return level[0]
+
+
+def fetch_block_data(height: int, *, api: str = BLOCK_API,
+                     timeout: float = 45.0) -> dict:
+    """Fetch a block's hash, 80-byte header and txids from a public API."""
+    if not isinstance(height, int) or height <= 0:
+        raise CalendarError("height must be a positive integer")
+    try:
+        with urllib.request.urlopen(f"{api}/block-height/{height}", timeout=timeout) as r:
+            block_hash = r.read().decode("ascii").strip()
+        with urllib.request.urlopen(f"{api}/block/{block_hash}/header", timeout=timeout) as r:
+            header_hex = r.read().decode("ascii").strip()
+        with urllib.request.urlopen(f"{api}/block/{block_hash}/txids", timeout=timeout) as r:
+            txids = json.loads(r.read().decode("utf-8"))
+    except Exception as exc:
+        raise CalendarError(f"block fetch failed: {type(exc).__name__}: {exc}") from exc
+    if len(bytes.fromhex(header_hex)) != 80:
+        raise CalendarError("fetched header is not 80 bytes")
+    return {"height": height, "block_hash": block_hash,
+            "header": header_hex, "txids": txids}
+
+
+def verify_bitcoin_attestation(msg_hex: str, height: int, *,
+                               fetch_block: Optional[Callable[[int], dict]] = None,
+                               api: str = BLOCK_API,
+                               timeout: float = 45.0) -> dict:
+    """Verify a Bitcoin block-header attestation against the real block.
+
+    Checks, in order, and records each one: the header hashes to the block
+    hash, the header's merkle field equals the root recomputed from the
+    block's txids, and the attestation's message equals that root. Anything
+    short of all three is ``verified: False`` with the failing checks named.
+    """
+    fetch = fetch_block or (lambda h: fetch_block_data(h, api=api, timeout=timeout))
+    report: dict[str, Any] = {
+        "verified": False,
+        "height": height,
+        "msg": msg_hex,
+        "block_hash": None,
+        "header_hash_ok": False,
+        "merkle_ok": False,
+        "msg_matches_root": False,
+        "merkle_root": None,
+        "reasons": [],
+    }
+    try:
+        block = fetch(int(height))
+    except Exception as exc:
+        report["reasons"].append(f"block fetch failed: {type(exc).__name__}: {exc}")
+        return report
+    try:
+        header = bytes.fromhex(block["header"])
+        if len(header) != 80:
+            raise CalendarError("header is not 80 bytes")
+        header_hash = sha256d(header)[::-1].hex()
+        report["block_hash"] = block.get("block_hash")
+        report["header_hash_ok"] = header_hash == str(block.get("block_hash", "")).lower()
+        if not report["header_hash_ok"]:
+            report["reasons"].append(
+                f"header hashes to {header_hash}, block hash is {block.get('block_hash')}")
+        root = merkle_root(list(block["txids"]))
+        report["merkle_root"] = root[::-1].hex()
+        report["merkle_ok"] = header[36:68] == root
+        if not report["merkle_ok"]:
+            report["reasons"].append("header merkle field does not match recomputed tx merkle root")
+        try:
+            msg = bytes.fromhex(msg_hex)
+        except ValueError as exc:
+            raise CalendarError("attestation message is not hex") from exc
+        report["msg_matches_root"] = msg == root
+        if not report["msg_matches_root"]:
+            report["reasons"].append("attestation message is not the block merkle root")
+    except (KeyError, ValueError, TypeError, CalendarError) as exc:
+        report["reasons"].append(f"verification error: {exc}")
+        return report
+    report["verified"] = bool(report["header_hash_ok"] and report["merkle_ok"]
+                              and report["msg_matches_root"])
+    return report
+
+
+def fetch_upgrade(calendar_uri: str, msg_hex: str, *, timeout: float = 30.0) -> dict:
+    """GET a calendar's /timestamp/<commitment> upgrade for one attestation.
+
+    A 404 with a "pending" body is the normal not-yet-confirmed answer and is
+    reported as such, never as a failure of the wire exchange.
+    """
+    result: dict[str, Any] = {"calendar": calendar_uri, "msg": msg_hex, "ok": False,
+                              "http_status": None, "pending": False, "body": b"",
+                              "error": None}
+    url = f"{calendar_uri.rstrip('/')}/timestamp/{msg_hex}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            result["http_status"] = response.status
+            result["body"] = response.read()
+            result["ok"] = True
+    except urllib.error.HTTPError as exc:
+        result["http_status"] = exc.code
+        body = b""
+        try:
+            body = exc.read()
+        except Exception:
+            pass
+        result["body"] = body
+        if exc.code == 404:
+            result["pending"] = True
+            result["ok"] = True
+        else:
+            result["error"] = f"HTTP {exc.code} {exc.reason}"
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
+
+def parse_confirmation(proof_bytes: bytes, msg_hex: str, *,
+                       fetch_block: Optional[Callable[[int], dict]] = None,
+                       api: str = BLOCK_API, timeout: float = 45.0) -> dict:
+    """Find and verify a Bitcoin attestation inside a (possibly upgraded) proof."""
+    msg = bytes.fromhex(msg_hex)
+    tree = parse_timestamp(proof_bytes, msg)
+    attestations = all_attestations(tree)
+    bitcoin = [a for a in attestations if a.get("kind") == "bitcoin"]
+    report: dict[str, Any] = {
+        "attestations": [{k: v for k, v in a.items() if k in {"kind", "uri", "height", "msg"}}
+                         for a in attestations],
+        "has_bitcoin_attestation": bool(bitcoin),
+        "verified": False,
+        "pending": any(a.get("kind") == "pending" for a in attestations),
+    }
+    if not bitcoin:
+        report["state"] = "unconfirmed"
+        return report
+    verification = verify_bitcoin_attestation(
+        bitcoin[0]["msg"], int(bitcoin[0]["height"]), fetch_block=fetch_block,
+        api=api, timeout=timeout)
+    report["verification"] = verification
+    report["height"] = verification["height"]
+    report["verified"] = verification["verified"]
+    report["state"] = "confirmed" if verification["verified"] else "unconfirmed"
+    return report
+
+
+def poll_confirmation(msg_hex: str, calendar_uri: str, *,
+                      attempts: int = 1, interval: float = 0.0,
+                      fetch_block: Optional[Callable[[int], dict]] = None,
+                      fetch_upgrade_fn: Optional[Callable[..., dict]] = None,
+                      api: str = BLOCK_API, timeout: float = 30.0) -> dict:
+    """Poll one calendar for an upgrade; confirm only with verified block data.
+
+    States: ``pending`` (calendar has no upgrade yet), ``confirmed`` (header
+    and merkle path verified), ``unconfirmed`` (upgrade exists but is not a
+    verified Bitcoin attestation), ``error`` (wire failure). A pending proof
+    is never reported as anchored.
+    """
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
+    last: dict[str, Any] = {"state": "error", "attempts": 0}
+    fetcher = fetch_upgrade_fn or fetch_upgrade
+    for attempt in range(1, attempts + 1):
+        fetched = fetcher(calendar_uri, msg_hex, timeout=timeout)
+        last = {"state": "error", "attempts": attempt, "calendar": calendar_uri,
+                "msg": msg_hex, "http_status": fetched["http_status"],
+                "error": fetched["error"]}
+        if fetched["pending"]:
+            last["state"] = "pending"
+            last["pending"] = True
+        elif fetched["ok"]:
+            confirmed = parse_confirmation(fetched["body"], msg_hex,
+                                           fetch_block=fetch_block, api=api,
+                                           timeout=timeout)
+            last.update(confirmed)
+            last["calendar"] = calendar_uri
+            last["msg"] = msg_hex
+            last["http_status"] = fetched["http_status"]
+            last["proof_bytes"] = len(fetched["body"])
+        if last["state"] != "pending" or attempt == attempts:
+            break
+        if interval:
+            time.sleep(interval)
+    last["anchored"] = last.get("state") == "confirmed"
+    return last
+
+
+# --------------------------------------------------------------------------
 # wire
 # --------------------------------------------------------------------------
 
@@ -382,6 +597,7 @@ def submit_digest(digest: Any, calendar_url: str, *, timeout: float = 30.0) -> d
         return result
 
     result["bytes"] = len(body)
+    result["proof"] = body.hex()
     if not body:
         result["error"] = "empty response body"
         return result
