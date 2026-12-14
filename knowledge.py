@@ -206,7 +206,7 @@ class KnowledgeBase:
         scored: list[tuple[float, int, dict]] = []
         for dtag, ev in self.repo.heads().items():
             try:
-                body = m.decode_body(ev, self.repo._kc)
+                body = m.decode_engram(ev, self.repo._kc)
             except Exception:
                 continue
             slug = body.get("slug")

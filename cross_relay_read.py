@@ -80,7 +80,7 @@ def main():
     found = 0
     for dtag, ev in sorted(heads.items()):
         try:
-            body = m.decode_body(ev, kc)
+            body = m.decode_engram(ev, kc)
         except Exception:
             continue
         slug = body.get("slug", "")

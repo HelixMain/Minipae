@@ -157,7 +157,7 @@ def pull(sk: bytes, owner: bytes, relay: str, omokoda_url: str, agent_id: str | 
     nodes: dict = {}
     for dtag, ev in heads.items():
         try:
-            body = m.decode_body(ev, kc)
+            body = m.decode_engram(ev, kc)
         except Exception:
             continue
         slug = body.get("slug", "")
@@ -216,7 +216,7 @@ def pull_glyphs(sk: bytes, owner: bytes, relays: list[str], since_ts: float = 0.
     glyphs: dict[str, dict] = {}  # canonical_id -> payload
     for dtag, ev in heads.items():
         try:
-            body = m.decode_body(ev, kc)
+            body = m.decode_engram(ev, kc)
         except Exception:
             continue
         slug = body.get("slug", "")

@@ -208,7 +208,7 @@ class EngramRepo:
         if ev is None:
             return None
         try:
-            return m.decode_body(ev, self._kc).get("value")
+            return m.decode_engram(ev, self._kc, expected_slug=slug).get("value")
         except Exception:
             return None
 
@@ -221,7 +221,7 @@ class EngramRepo:
         out: dict[str, dict] = {}
         for dtag, ev in self.heads().items():
             try:
-                body = m.decode_body(ev, self._kc)
+                body = m.decode_engram(ev, self._kc)
             except Exception:
                 continue
             slug = body.get("slug")
@@ -244,7 +244,7 @@ class EngramRepo:
         out: dict[str, str] = {}
         for slug, ev in self.heads().items():
             try:
-                body = m.decode_body(ev, self._kc)
+                body = m.decode_engram(ev, self._kc)
             except Exception:
                 continue
             name = body.get("slug")
@@ -342,7 +342,7 @@ class EngramRepo:
         tombstoned = False
         if head is not None:
             try:
-                tombstoned = m.decode_body(head, self._kc).get("value") is None
+                tombstoned = m.decode_engram(head, self._kc, expected_slug=slug).get("value") is None
             except Exception:
                 tombstoned = False
         deletion_events = [
@@ -360,7 +360,7 @@ class EngramRepo:
             if not any(t[0] == "d" and t[1] == dtag for t in ev.get("tags", [])):
                 continue
             try:
-                if m.decode_body(ev, self._kc).get("value") is None:
+                if m.decode_engram(ev, self._kc, expected_slug=slug).get("value") is None:
                     tombstone_ids.append((ev.get("created_at", 0), ev["id"]))
             except Exception:
                 continue
@@ -455,7 +455,7 @@ class EngramRepo:
         scored: list[tuple[float, dict]] = []
         for dtag, ev in self.heads().items():
             try:
-                body = m.decode_body(ev, self._kc)
+                body = m.decode_engram(ev, self._kc)
             except Exception:
                 continue
             slug = body.get("slug")

@@ -1107,7 +1107,7 @@ def synced_heads(relays: list[str], agent_pub_hex: str, owner_pub_hex: str, kc: 
     # (select_heads/merge_heads dedup by created_at), missed updates aren't.
     since_arg = max(0, since - 30) if since is not None else None
     events = asyncio.run(query_multi(relays, [agent_pub_hex], since=since_arg))
-    fresh = select_heads(events, kc)
+    fresh = select_heads(events, kc, author=agent_pub_hex)
     merged = merge_heads(cache, fresh)
     save_cache(agent_pub_hex, owner_pub_hex, merged)
     return merged
@@ -1116,20 +1116,116 @@ def synced_heads(relays: list[str], agent_pub_hex: str, owner_pub_hex: str, kc: 
 # --------------------------------------------------------------------------
 # head selection + decode
 # --------------------------------------------------------------------------
-def select_heads(events: list[dict], kc: bytes) -> dict[str, dict]:
-    """Latest valid event per slug (d-tag), per NIP-AE head selection."""
+def signature_valid(ev: dict) -> bool:
+    """True when *ev* carries a well-formed BIP-340 signature over its own id."""
+    try:
+        return schnorr_verify(bytes.fromhex(ev["id"]), bytes.fromhex(ev["pubkey"]),
+                              bytes.fromhex(ev["sig"]))
+    except Exception:
+        return False
+
+
+def select_heads_without_decode(events: list[dict], *,
+                                author: str | bytes | None = None) -> dict[str, dict]:
+    """Latest signature-valid kind-30174 event per d-tag, contents NOT checked.
+
+    Reporting only: used where a caller must name a head it cannot decrypt
+    (e.g. an anchor recovery naming a ``foreign`` signer). Never read a value
+    from this map — use :func:`select_heads` for that, which also requires the
+    content to decrypt and the d-tag to bind to the decrypted slug.
+    """
+    if isinstance(author, (bytes, bytearray)):
+        author_hex = bytes(author).hex()
+    else:
+        author_hex = str(author).lower() if author else None
     heads: dict[str, dict] = {}
     for ev in events:
+        if not isinstance(ev, dict) or ev.get("kind") != KIND_AGENT_ENGRAM:
+            continue
+        if author_hex is not None and str(ev.get("pubkey", "")).lower() != author_hex:
+            continue
         dtag = next((t[1] for t in ev.get("tags", []) if t[0] == "d"), None)
-        if not dtag:
+        if not dtag or not signature_valid(ev):
             continue
-        # verify sig
-        try:
-            if not schnorr_verify(bytes.fromhex(ev["id"]), bytes.fromhex(ev["pubkey"]),
-                                  bytes.fromhex(ev["sig"])):
-                continue
-        except Exception:
+        cur = heads.get(dtag)
+        if cur is None or ev["created_at"] > cur["created_at"]:
+            heads[dtag] = ev
+    return heads
+
+
+def head_body(ev: dict, kc: bytes, *, dtag_key: bytes | None = None,
+              require_dtag_binding: bool = True) -> dict | None:
+    """Decoded body of *ev* if it is a genuine engram of this key, else None.
+
+    "Genuine" means: kind 30174, a valid signature, NIP-44 content that
+    decrypts under *kc*, a JSON object body, a valid slug, and a d-tag that is
+    exactly ``d_tag(body["slug"], kc)``. Anything else is not an addressable
+    engram of this agent and must never become a head — a stranger can read a
+    d-tag off the wire, so without the d-tag↔slug binding a newer event that
+    merely reuses the tag could hide a live engram from every read path.
+
+    ``dtag_key`` defaults to ``kc``. An external producer (SID) computes the
+    d-tag under its own namespace key while encrypting under NIP-44, so a
+    caller that knows the split passes it explicitly rather than being
+    silently dropped.
+
+    ``require_dtag_binding=False`` keeps the signature/decrypt/slug checks but
+    skips the d-tag comparison. Only a caller that verifies against an external
+    producer's own anchor (which the comparison then proves by other means)
+    should use it; every value read path keeps the binding on.
+    """
+    if dtag_key is None:
+        dtag_key = kc
+    if not isinstance(dtag_key, (bytes, bytearray)) or not dtag_key:
+        raise ValueError("dtag_key must be non-empty bytes")
+    if not isinstance(ev, dict) or ev.get("kind") != KIND_AGENT_ENGRAM:
+        return None
+    dtag = next((t[1] for t in ev.get("tags", []) if t[0] == "d"), None)
+    if not dtag:
+        return None
+    if not signature_valid(ev):
+        return None
+    try:
+        body = decode_body(ev, kc)
+    except Exception:
+        return None
+    if not isinstance(body, dict):
+        return None
+    slug = body.get("slug")
+    if not isinstance(slug, str) or not validate_slug(slug):
+        return None
+    if require_dtag_binding and not _ct_equal(d_tag(slug, bytes(dtag_key)).encode(),
+                                             str(dtag).encode()):
+        return None
+    return body
+
+
+def select_heads(events: list[dict], kc: bytes, *,
+                 author: str | bytes | None = None,
+                 dtag_key: bytes | None = None,
+                 require_dtag_binding: bool = True) -> dict[str, dict]:
+    """Latest valid engram per slug (d-tag), per NIP-AE head selection.
+
+    Only events that pass :func:`head_body` are candidates: the right kind, a
+    valid signature, content this key can decrypt, and a d-tag that binds to
+    the decrypted slug. ``author`` (hex string or 32 bytes) additionally pins
+    the signer, so a caller that knows whose engrams it asked for cannot be
+    served somebody else's.
+    """
+    if isinstance(author, (bytes, bytearray)):
+        author_hex = bytes(author).hex()
+    else:
+        author_hex = str(author).lower() if author else None
+    heads: dict[str, dict] = {}
+    for ev in events:
+        if not isinstance(ev, dict):
             continue
+        if author_hex is not None and str(ev.get("pubkey", "")).lower() != author_hex:
+            continue
+        if head_body(ev, kc, dtag_key=dtag_key,
+                     require_dtag_binding=require_dtag_binding) is None:
+            continue
+        dtag = next(t[1] for t in ev["tags"] if t[0] == "d")
         cur = heads.get(dtag)
         if cur is None or ev["created_at"] > cur["created_at"]:
             heads[dtag] = ev
@@ -1138,6 +1234,31 @@ def select_heads(events: list[dict], kc: bytes) -> dict[str, dict]:
 
 def decode_body(ev: dict, kc: bytes) -> dict:
     return json.loads(nip44_decrypt(ev["content"], kc))
+
+
+def decode_engram(ev: dict, kc: bytes, *, expected_slug: str | None = None) -> dict:
+    """Decode *ev* as a genuine engram of this key, or raise ``ValueError``.
+
+    Stricter than :func:`decode_body` on purpose: read paths must not trust the
+    plaintext shape of a signed envelope. The event has to pass
+    :func:`head_body` (kind 30174, valid signature, decryptable, d-tag bound to
+    the decrypted slug), optionally address exactly *expected_slug*, and carry
+    ``value`` as a string or null (a tombstone). Anything else is refused, so a
+    signed event can never answer another slug's address and a non-text value
+    never reaches a store or a file.
+    """
+    body = head_body(ev, kc)
+    if body is None:
+        raise ValueError("not a verifiable engram for this key")
+    slug = body.get("slug")
+    if expected_slug is not None and slug != expected_slug:
+        raise ValueError(
+            f"engram answers {slug!r}, not the requested {expected_slug!r}"
+        )
+    value = body.get("value")
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"engram value must be a string or null, got {type(value).__name__}")
+    return body
 
 
 # --------------------------------------------------------------------------
@@ -1248,13 +1369,13 @@ class NipaeClient:
         if not validate_slug(slug):
             raise ValueError(f"invalid slug: {slug!r}")
         events = self._query_all()
-        heads = select_heads(events, self._kc)
+        heads = select_heads(events, self._kc, author=self._pub)
         want = d_tag(slug, self._kc)
         ev = heads.get(want)
         if not ev:
             return None
         try:
-            body = decode_body(ev, self._kc)
+            body = decode_engram(ev, self._kc, expected_slug=slug)
         except Exception:
             return None
         return body.get("value")  # None means tombstoned
@@ -1267,11 +1388,11 @@ class NipaeClient:
         single relay query instead of N gets. Tombstoned entries (value None)
         are omitted. Read-only: same head selection as ``get()``, no writes.
         """
-        heads = select_heads(self._query_all(), self._kc)
+        heads = select_heads(self._query_all(), self._kc, author=self._pub)
         out: dict[str, str] = {}
         for ev in heads.values():
             try:
-                body = decode_body(ev, self._kc)
+                body = decode_engram(ev, self._kc)
             except Exception:
                 continue
             slug = body.get("slug")
@@ -1514,7 +1635,7 @@ def main():
         heads = synced_heads(relays, agent_pub.hex(), owner.hex(), kc)
         for dtag, ev in sorted(heads.items()):
             try:
-                body = decode_body(ev, kc)
+                body = decode_engram(ev, kc)
                 slug = body.get("slug")
                 val = body.get("value")
                 if val is None:
@@ -1531,7 +1652,7 @@ def main():
         ev = heads.get(want)
         if not ev:
             print(f"no memory at {args.slug}", file=sys.stderr); sys.exit(1)
-        body = decode_body(ev, kc)
+        body = decode_engram(ev, kc, expected_slug=args.slug)
         val = body.get("value")
         if val is None:
             print(f"tombstoned: {args.slug}", file=sys.stderr); sys.exit(1)
@@ -1575,7 +1696,7 @@ def main():
         async def _watch():
             async for ev in subscribe_stream(relays[0], [agent_pub.hex()]):
                 try:
-                    body = decode_body(ev, kc)
+                    body = decode_engram(ev, kc)
                 except Exception:
                     continue
                 slug = body.get("slug")

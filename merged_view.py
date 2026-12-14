@@ -40,7 +40,7 @@ def build_merged_view(heads: dict[str, dict], kc: bytes) -> dict:
     view: dict[str, dict[str, list]] = {}
     for dtag, ev in heads.items():
         try:
-            body = m.decode_body(ev, kc)
+            body = m.decode_engram(ev, kc)
         except Exception:
             continue
         if body.get("value") is None:

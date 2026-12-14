@@ -277,7 +277,8 @@ def external_index_from_events(
     stored value, never the ev["content"] NIP-44 envelope."""
     dk = _dtag_key(kc, dtag_key)
     out: dict[str, dict[str, str]] = {}
-    for ev in m.select_heads(events, kc).values():
+    for ev in m.select_heads(events, kc, dtag_key=dk,
+                             require_dtag_binding=False).values():
         if expected_pubkey is not None and ev.get("pubkey", "").lower() != expected_pubkey.lower():
             continue
         try:
@@ -797,16 +798,23 @@ def recover_from_events(
     ``dtag_key`` (SID's namespace_key) when supplied, else ``kc`` —
     pass it explicitly or every slug mismatches on d_tag."""
     dk = _dtag_key(kc, dtag_key)
-    heads = m.select_heads(events, kc)
+    external = _is_external_anchor(anchor)
+    # An external (SID) producer signs a d-tag computed under its own
+    # namespace key while the content decrypts under kc; the anchor proof is
+    # what proves the d-tags, so the read-time binding is not applied here.
+    heads = m.select_heads(events, kc, dtag_key=dk,
+                           require_dtag_binding=not external)
     entries: dict = {}
     index: dict[str, dict[str, str]] = {}
     foreign: list[str] = []
-    external = _is_external_anchor(anchor)
     agent_pub = (anchor.get("pubkey") or "").lower() if isinstance(anchor, dict) else ""
+    # A foreign head cannot decrypt under the agent's conversation key, so it
+    # never reaches ``heads``. Name it from the signature-valid head map
+    # (reporting only — no value is ever read from there) and fail the proof.
+    for dtag, ev in m.select_heads_without_decode(events).items():
+        if ev.get("pubkey", "").lower() != agent_pub:
+            foreign.append(str(ev.get("id", "")))
     for ev in heads.values():
-        # signer check BEFORE decode: a foreign head cannot decrypt under
-        # the agent's conversation key, so its slug is unknowable — report
-        # the event id, and fail the proof (see below).
         if ev.get("pubkey", "").lower() != agent_pub:
             foreign.append(str(ev.get("id", "")))
             continue

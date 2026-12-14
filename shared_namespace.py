@@ -177,7 +177,7 @@ def read_events(
 ) -> dict[str, Any]:
     """Heads from ``events`` that decrypt under ``kc`` AND sit in ``namespace``.
 
-    Uses minipae's own read path (``select_heads`` → ``decode_body``):
+    Uses minipae's own read path (``select_heads`` → ``decode_engram``):
     signature-invalid events are dropped by head selection, undecryptable
     ones (a different agent/owner key) are dropped here, tombstones are
     omitted, and every other namespace is omitted even when it decrypts.
@@ -186,7 +186,7 @@ def read_events(
     out: dict[str, Any] = {}
     for ev in m.select_heads(events, kc).values():
         try:
-            body = m.decode_body(ev, kc)
+            body = m.decode_engram(ev, kc)
         except Exception:
             continue
         slug = body.get("slug", "")
