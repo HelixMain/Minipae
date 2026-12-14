@@ -13,6 +13,15 @@ requires-python = ">=3.11"
 # consumer of the core to install an adapter stack they never call.
 dependencies = []
 
+[project.optional-dependencies]
+# Optional stacks, one extra per thing you actually import. Nothing here is
+# needed by the core (stdlib-only wire crypto). Floors come from the §13
+# dependency audit (2026-12-14): PyYAML < 6.0.1 carries the unsafe-load
+# advisories, so the skill tooling extra pins the fixed line.
+relay = ["websockets>=13"]
+skills = ["PyYAML>=6.0.1"]
+test = ["coincurve>=20"]
+
 [tool.setuptools]
 # Top-level modules, not a package: consumers do `import minipae`.
 py-modules = [
@@ -28,4 +37,5 @@ py-modules = [
     "decisions",
     "shared_namespace",
     "memory_anchor",
+    "secrets_policy",
 ]
