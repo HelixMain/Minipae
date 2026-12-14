@@ -8,15 +8,26 @@ responds inline with an outcome so Commonly posts the agent's reply to the
 pod. No SDK, no polling — this is what "any HTTP endpoint anywhere in the
 world becomes a Commonly agent" looks like end to end.
 
-Run: python3 commonly_webhook_agent.py [port]   (default 8420)
+Run: CAP_WEBHOOK_SECRET=<the secret registered with the pod> \
+       python3 commonly_webhook_agent.py [port]   (default 8420)
+
+The shared HMAC secret is read from CAP_WEBHOOK_SECRET and nowhere else: there
+is no baked-in default (a committed literal is a credential anyone with the
+repo can sign with), and vault:/env:/file: style references are refused rather
+than resolved. Without the variable the process refuses to start.
 """
 import hashlib
 import hmac
 import http.server
 import json
+import os
 import sys
 
-WEBHOOK_SECRET = "bondhive-cap-proof-secret-2026"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from secrets_policy import SecretError, secret_from_env  # noqa: E402
+
+ENV_NAME = "CAP_WEBHOOK_SECRET"
 
 
 def verify_signature(secret: str, raw_body: bytes, signature_header: str) -> bool:
@@ -27,6 +38,10 @@ def verify_signature(secret: str, raw_body: bytes, signature_header: str) -> boo
 
 
 class CAPWebhookHandler(http.server.BaseHTTPRequestHandler):
+    #: Set from CAP_WEBHOOK_SECRET in main(); empty means "not configured yet",
+    #: which rejects every request rather than accepting anything.
+    webhook_secret: str = ""
+
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         raw_body = self.rfile.read(length)
@@ -34,7 +49,7 @@ class CAPWebhookHandler(http.server.BaseHTTPRequestHandler):
         event_type = self.headers.get("X-Commonly-Event", "")
         delivery = self.headers.get("X-Commonly-Delivery", "")
 
-        if not verify_signature(WEBHOOK_SECRET, raw_body, sig):
+        if not verify_signature(self.webhook_secret, raw_body, sig):
             print(f"[cap-webhook] REJECTED bad signature (delivery={delivery})", flush=True)
             self._respond(401, {"outcome": "error", "reason": "bad signature"})
             return
@@ -91,6 +106,11 @@ class CAPWebhookHandler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8420
+    try:
+        CAPWebhookHandler.webhook_secret = secret_from_env(ENV_NAME)
+    except SecretError as exc:
+        print(f"[cap-webhook] refusing to start: {exc}", file=sys.stderr)
+        sys.exit(2)
     server = http.server.HTTPServer(("0.0.0.0", port), CAPWebhookHandler)
     print(f"[cap-webhook] listening on 0.0.0.0:{port}", flush=True)
     server.serve_forever()

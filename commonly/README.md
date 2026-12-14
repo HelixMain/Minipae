@@ -191,7 +191,10 @@ docker compose up -d backend
 
 # 2. Log in (from the VPS/host itself — backend is 127.0.0.1-only), create
 #    a pod, install the webhook agent pointing at the container by its
-#    Docker Compose service name — no host port, no IP juggling needed:
+#    Docker Compose service name — no host port, no IP juggling needed.
+#    The shared HMAC secret is never committed: generate one, export it for
+#    the webhook process (CAP_WEBHOOK_SECRET), and register the same value:
+WEBHOOK_SECRET=$(python3 -c 'import secrets;print(secrets.token_hex(16))')
 DEV_PW=$(grep '^LOCAL_DEV_LOGIN_PASSWORD=' .env | cut -d= -f2)
 TOKEN=$(curl -s -X POST localhost:5000/api/auth/login -H 'Content-Type: application/json' \
   -d "{\"email\":\"dev@commonly.local\",\"password\":\"$DEV_PW\"}" | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
@@ -209,15 +212,19 @@ curl -s -X POST localhost:5000/api/registry/install -H 'Content-Type: applicatio
     \"config\": { \"runtime\": {
       \"runtimeType\": \"webhook\",
       \"webhookUrl\": \"http://webhook-agent:8420/commonly\",
-      \"webhookSecret\": \"bondhive-cap-proof-secret-2026\"
+      \"webhookSecret\": \"$WEBHOOK_SECRET\"
     }}
   }"
 
-# 3. Trigger a turn
+# 3. Start the receiving endpoint with the same secret (it refuses to start
+#    without it, and refuses vault:/env:/file: references):
+CAP_WEBHOOK_SECRET=$WEBHOOK_SECRET python3 commonly/webhook_agent.py 8420
+
+# 4. Trigger a turn
 curl -s -X POST localhost:5000/api/messages/$POD_ID -H 'Content-Type: application/json' \
   -H "Authorization: Bearer $TOKEN" -d '{"content": "@bondhive-cap-proof prove it"}'
 
-# 4. Confirm the reply landed
+# 5. Confirm the reply landed
 curl -s localhost:5000/api/messages/$POD_ID -H "Authorization: Bearer $TOKEN" | python3 -m json.tool
 ```
 
