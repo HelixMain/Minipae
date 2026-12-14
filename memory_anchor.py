@@ -324,6 +324,7 @@ def create_anchor(
     external_root: Optional[str] = None,
     external_index: Any = None,
     ns_id: Optional[str] = None,
+    aux: Optional[bytes] = None,
 ) -> dict:
     """Anchor memory under the agent key in ``seckey`` (BIP-340).
 
@@ -385,7 +386,15 @@ def create_anchor(
             "manifest_sha256": hashlib.sha256(canonical(manifest)).hexdigest(),
             "manifest": manifest,
         }
-    anchor["sig"] = m.schnorr_sign(_anchor_digest(anchor), sk, secrets.token_bytes(32)).hex()
+    # aux is BIP-340's extra randomness: random by default. A caller that
+    # needs a reproducible anchor (export -> restore comparison) may pin it
+    # to 32 bytes; BIP-340 still derives a per-message nonce, so this does
+    # not reuse a nonce across different messages.
+    if aux is None:
+        aux = secrets.token_bytes(32)
+    elif not isinstance(aux, bytes) or len(aux) != 32:
+        raise ValueError("aux must be 32 bytes")
+    anchor["sig"] = m.schnorr_sign(_anchor_digest(anchor), sk, aux).hex()
     return anchor
 
 
