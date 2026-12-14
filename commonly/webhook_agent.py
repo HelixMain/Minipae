@@ -60,10 +60,10 @@ class CAPWebhookHandler(http.server.BaseHTTPRequestHandler):
             self._respond(400, {"outcome": "error", "reason": "bad json"})
             return
 
-        print(f"[cap-webhook] verified event type={event_type} delivery={delivery} "
-              f"payload={event.get('payload')}", flush=True)
-
         outcome = self._handle_turn(event)
+        # Identifiers only: never log the payload or message content.
+        print(f"[cap-webhook] verified event type={event_type} delivery={delivery} "
+              f"outcome={outcome.get('outcome')}", flush=True)
         self._respond(200, outcome)
 
     def _handle_turn(self, event: dict) -> dict:

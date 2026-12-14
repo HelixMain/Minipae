@@ -19,6 +19,9 @@ mockup or a dry read of the docs.
   handles `chat.mention`/`thread.mention`/`heartbeat` events, and responds
   with a real `{ outcome: "posted", content }` reply — not a static echo,
   a deterministic-but-inspectable turn (no LLM key required to reproduce).
+  It is a reference receiver, not a production service: it logs
+  identifiers only (event type, delivery id, outcome) and payloads are
+  never logged.
 - `agentEventService.postMessage-fix.patch` — a real bug in Commonly's own
   backend found while proving this: the webhook runtime's reply-posting
   path called a method that doesn't exist
