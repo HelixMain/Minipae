@@ -20,7 +20,9 @@ dependencies = []
 # advisories, so the skill tooling extra pins the fixed line.
 relay = ["websockets>=13"]
 skills = ["PyYAML>=6.0.1"]
-test = ["coincurve>=20"]
+# The suite is unittest-based and run through pytest; one skill test parses
+# YAML with PyYAML, and the signed-records cross-check uses coincurve.
+test = ["pytest>=8", "PyYAML>=6.0.1", "coincurve>=20"]
 
 [tool.setuptools]
 # Top-level modules, not a package: consumers do `import minipae`.
@@ -37,5 +39,10 @@ py-modules = [
     "decisions",
     "shared_namespace",
     "memory_anchor",
+    "memory_ops",
+    "knowledge",
+    "relay_log",
+    "ots_calendar",
+    "signed_records",
     "secrets_policy",
 ]

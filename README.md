@@ -101,24 +101,56 @@ python3 minipae.py rm  mem/values/honesty      # tombstone
 - Tombstone = body `{"slug": ..., "value": null}`; readers treat the slug as absent
 - Richer taxonomies (provenance, trust, working sets) are companion-NIP extensions
 
+## Install
+
+The core is stdlib-only: it installs and imports with no third-party package
+at all. Optional extras exist for relay I/O, skill tooling and the test suite;
+install only the one you actually import.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install .                 # core, no runtime dependencies
+pip install ".[relay]"        # websockets>=13, only for relay publish/query
+pip install ".[skills]"       # PyYAML>=6.0.1, only for skills/de_verify_skill
+pip install ".[test]"         # pytest + PyYAML + coincurve, only for the suite
+```
+
+Editable checkout: `pip install -e ".[test]"`.
+
+Verified 2026-12-14 from brand-new venvs on Python 3.12.3: after `pip install .`
+(core) all 18 declared modules import while `websockets`, `yaml`, `coincurve`
+and `pytest` are absent; each extra then installs separately and provides its
+single import.
+
 ## Dependencies
 
-- `cryptography` (AES-GCM not needed anymore — only stdlib crypto used; kept for
-  potential future use), `websockets`
-- Everything else: Python stdlib
+- Core: Python stdlib only (no third-party runtime dependency)
+- `relay` extra: `websockets` (relay publish/query, `relay_log`, live tests)
+- `skills` extra: `PyYAML` (skill catalog verification)
+- `test` extra: `pytest` (runner), `PyYAML`, `coincurve` (cross-check in
+  `test_signed_records`)
 
 ## Tests
 
 ```bash
+pip install ".[test]"
 python3 -m pytest tests/ -q
 ```
 
-70 passed, 4 skipped (the 4 skips need an external `GENOFFICE_REPO` checkout
-and are not run in CI without it). Covers BIP-340 roundtrip, NIP-44 official
-test vectors, padding boundaries, tamper/wrong-key rejection, head selection,
-NIP-42 auth frame parsing against captured live relay frames, the bridge
-agent, both live skills, the runtime registry schema, and the merged-view
-namespace separation.
+`tests/run_tests.py` is a stdlib-only smoke runner and needs no extras.
+Run the suite from the activated venv as shown above: one skill test
+shells out to `python3` (via `skills/de_verify_skill/verify.sh`), so it
+needs the venv's Python first on `PATH`.
+
+Some tests skip unless their external input exists: 4 document skills need a
+`GENOFFICE_REPO` checkout, and live relay / OpenTimestamps runs are opt-in with
+`NIPAE_RELAY_LIVE=1` / `NIPAE_OTS_LIVE=1`. Covers BIP-340 roundtrip, NIP-44
+official test vectors, padding boundaries, tamper/wrong-key rejection, head
+selection, NIP-42 auth frame parsing against captured live relay frames, the
+bridge agent, both live skills, the runtime registry schema, the merged-view
+namespace separation, knowledge ingestion, relay deletion reporting and OTS
+confirmation.
 
 ---
 

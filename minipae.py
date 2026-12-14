@@ -15,7 +15,8 @@ Wire protocol implemented here (per NIP-AE draft):
   - tombstone = body {"slug": ..., "value": null}
   - head selection: addressable events, latest per (kind, pubkey, d)
 
-Dependencies: cryptography, websockets (pure-python BIP-340 + NIP-44 here).
+Dependencies: stdlib only (pure-python BIP-340 + NIP-44 here). `websockets` is
+needed only for relay I/O and ships as the optional extra `minipae[relay]`.
 
 Usage (CLI):
   python3 minipae.py gen-key > agent.nsec        # new agent keypair
